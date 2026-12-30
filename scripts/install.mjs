@@ -13,7 +13,12 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_STATE_DIR, ensureStateFile, resolveStatePath } from '../lib/state-store.mjs'
+import {
+  DEFAULT_STATE_DIR,
+  PLUGIN_VERSION,
+  ensureStateFile,
+  resolveStatePath
+} from '../lib/state-store.mjs'
 
 export const GEMINI_HOOK_KEY = 'orca-orchestration-toggle'
 export const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -298,7 +303,7 @@ export function probeCodexHookTrust(cwd = process.cwd(), pluginRoot = PLUGIN_ROO
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'orca-orchestration-toggle-install', version: '0.2.0' } }
+      params: { clientInfo: { name: 'orca-orchestration-toggle-install', version: PLUGIN_VERSION } }
     })
   })
 }

@@ -161,6 +161,7 @@ async function main() {
   const combined = `${firstAttempt.stdout ?? ''}\n${firstAttempt.stderr ?? ''}`.trim()
   if (firstAttempt.status === 0) {
     console.log(combined || 'Plugin installed and running!')
+    console.log('\nTip: run `node scripts/doctor.mjs` anytime to verify health and version consistency.')
     return
   }
   console.log(combined)

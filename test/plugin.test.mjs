@@ -4,14 +4,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import {
+  clearRuntimeActive,
   clearWorkerSessions,
   countWorkerSessions,
   ensureStateFile,
   hashSessionId,
   isWorkerSession,
   migrateLegacyWorkerSessions,
+  readRuntimeActive,
   readStateStrict,
   toggleEnabled,
+  writeRuntimeActive,
   writeStateAtomic
 } from '../lib/state-store.mjs'
 import {
@@ -34,9 +37,26 @@ import {
 
 describe('orchestration toggle plugin', () => {
   let dir
+  let codexOrcaTranscript
+  let agyOrcaArtifact
+
+  function writeCodexTranscript(name, originator, paddingBytes = 0) {
+    const transcriptPath = join(dir, name)
+    const meta = {
+      type: 'session_meta',
+      payload: {
+        originator,
+        ...(paddingBytes > 0 ? { base_instructions: 'x'.repeat(paddingBytes) } : {})
+      }
+    }
+    writeFileSync(transcriptPath, `${JSON.stringify(meta)}\n{"type":"event_msg"}\n`, 'utf8')
+    return transcriptPath
+  }
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'orca-orch-plugin-'))
+    codexOrcaTranscript = writeCodexTranscript('codex-orca.jsonl', 'orca_desktop')
+    agyOrcaArtifact = join(dir, 'agy-sessions', 'conv-1', 'artifacts')
   })
 
   afterEach(() => {
@@ -60,70 +80,178 @@ describe('orchestration toggle plugin', () => {
     assert.equal(readStateStrict(statePath)?.enabled, false)
   })
 
-  it('fails closed when state or stdin is missing or corrupt', () => {
+  it('fails closed when runtime guard, state, or stdin is missing, stale, or mismatched', () => {
     const statePath = join(dir, 'missing.json')
+    const codexPayload = JSON.stringify({
+      session_id: 's1',
+      prompt: 'hello',
+      transcript_path: codexOrcaTranscript
+    })
+    const agyPayload = JSON.stringify({
+      conversationId: 'c1',
+      invocationNum: 0,
+      lastUserInput: 'hello',
+      artifactDirectoryPath: agyOrcaArtifact
+    })
+
+    // Missing runtime-active.json blocks injection even if state.json is ON.
+    writeStateAtomic({ enabled: true }, statePath)
+    assert.equal(evaluateHook('codex', codexPayload, { statePath, env: {} }), '')
+    assert.equal(evaluateHook('antigravity', agyPayload, { statePath, env: {} }), '{}')
+
+    // Dead PID blocks injection.
+    writeRuntimeActive(statePath, { pid: 99999999, version: '0.3.0' })
     assert.equal(
-      evaluateHook('codex', JSON.stringify({ session_id: 's1', prompt: 'hello' }), { statePath }),
+      evaluateHook('codex', codexPayload, { statePath, env: {}, expectedVersion: '0.3.0' }),
       ''
     )
+
+    // Hook/plugin version mismatch blocks injection.
+    writeRuntimeActive(statePath, { pid: process.pid, version: '0.2.0' })
     assert.equal(
-      evaluateHook(
-        'antigravity',
-        JSON.stringify({ conversationId: 'c1', invocationNum: 0, lastUserInput: 'hello' }),
-        { statePath }
-      ),
-      '{}'
+      evaluateHook('codex', codexPayload, { statePath, env: {}, expectedVersion: '0.3.0' }),
+      ''
     )
+
+    // clearRuntimeActive ignores mismatched PID so worker reloads cannot wipe the new worker.
+    assert.equal(clearRuntimeActive(statePath, process.pid + 1), false)
+    assert.ok(readRuntimeActive(statePath))
+    assert.equal(clearRuntimeActive(statePath, process.pid), true)
+    assert.equal(readRuntimeActive(statePath), null)
+
+    // Active runtime still fails closed on missing/corrupt state or invalid stdin.
+    writeRuntimeActive(statePath)
+    rmSync(statePath, { force: true })
+    assert.equal(evaluateHook('codex', codexPayload, { statePath, env: {} }), '')
+    assert.equal(evaluateHook('antigravity', agyPayload, { statePath, env: {} }), '{}')
 
     writeFileSync(statePath, '{broken json', 'utf8')
+    assert.equal(evaluateHook('codex', codexPayload, { statePath, env: {} }), '')
+
+    writeStateAtomic({ enabled: true }, statePath)
     assert.equal(
-      evaluateHook('codex', JSON.stringify({ session_id: 's1', prompt: 'hello' }), { statePath }),
+      evaluateHook(
+        'codex',
+        JSON.stringify({ prompt: 'missing session_id', transcript_path: codexOrcaTranscript }),
+        { statePath, env: {} }
+      ),
+      ''
+    )
+    assert.equal(evaluateHook('antigravity', '{bad', { statePath, env: {} }), '{}')
+  })
+
+  it('isolates hooks to Orca sessions and handles large Codex session_meta headers', () => {
+    const statePath = join(dir, 'state.json')
+    writeStateAtomic({ enabled: true }, statePath)
+    writeRuntimeActive(statePath)
+
+    // Standalone Codex originators must never receive injections.
+    for (const originator of ['Codex Desktop', 'codex-tui', 'openbot', 'T3 Code']) {
+      const path = writeCodexTranscript(`standalone-${originator.replace(/\W+/g, '_')}.jsonl`, originator)
+      assert.equal(
+        evaluateHook(
+          'codex',
+          JSON.stringify({ session_id: 's1', prompt: 'Fix tests', transcript_path: path }),
+          { statePath, env: {} }
+        ),
+        ''
+      )
+    }
+    assert.equal(
+      evaluateHook('codex', JSON.stringify({ session_id: 's1', prompt: 'Fix tests' }), {
+        statePath,
+        env: {}
+      }),
       ''
     )
 
-    writeStateAtomic({ enabled: true }, statePath)
-    assert.equal(evaluateHook('codex', JSON.stringify({ prompt: 'missing session_id' }), { statePath }), '')
-    assert.equal(evaluateHook('antigravity', '{bad', { statePath }), '{}')
+    // Large Orca Codex session_meta line (>50KB) still parses and injects cleanly.
+    const largeTranscript = writeCodexTranscript('codex-orca-large.jsonl', 'orca_desktop', 60000)
+    const largeOut = JSON.parse(
+      evaluateHook(
+        'codex',
+        JSON.stringify({ session_id: 's-large', prompt: 'Fix tests', transcript_path: largeTranscript }),
+        { statePath, env: {} }
+      )
+    )
+    assert.match(largeOut.hookSpecificOutput.additionalContext, /\$orchestration/)
+
+    // Standalone Antigravity app/CLI paths must never receive injections.
+    for (const artifactPath of [
+      join(dir, '.gemini', 'antigravity', 'brain', 'chat-1'),
+      join(dir, '.gemini', 'antigravity-cli', 'chat-2')
+    ]) {
+      assert.equal(
+        evaluateHook(
+          'antigravity',
+          JSON.stringify({
+            conversationId: 'c1',
+            invocationNum: 0,
+            lastUserInput: 'Fix tests',
+            artifactDirectoryPath: artifactPath
+          }),
+          { statePath, env: {} }
+        ),
+        '{}'
+      )
+    }
+
+    // Orca terminal env unlocks injection even without rollout/agy-sessions paths.
+    const termCodex = JSON.parse(
+      evaluateHook('codex', JSON.stringify({ session_id: 'term-1', prompt: 'Fix tests' }), {
+        statePath,
+        env: { ORCA_PANE_KEY: 'pane-1' }
+      })
+    )
+    assert.match(termCodex.hookSpecificOutput.additionalContext, /\$orchestration/)
+    const termAgy = JSON.parse(
+      evaluateHook(
+        'antigravity',
+        JSON.stringify({ conversationId: 'term-2', invocationNum: 0, lastUserInput: 'Fix tests' }),
+        { statePath, env: { ORCA_AGENT_PANE: '1' } }
+      )
+    )
+    assert.match(termAgy.injectSteps[0].systemMessage.systemMessage, /\/orchestration/)
   })
 
   it('injects provider-specific minimal hint when ON and nothing when OFF', () => {
     const statePath = join(dir, 'state.json')
     ensureStateFile(statePath)
-    assert.equal(
-      evaluateHook('codex', JSON.stringify({ session_id: 's1', prompt: 'Fix tests' }), { statePath }),
-      ''
-    )
-    assert.equal(
-      evaluateHook(
-        'antigravity',
-        JSON.stringify({ conversationId: 'c1', invocationNum: 0, lastUserInput: 'Fix tests' }),
-        { statePath }
-      ),
-      '{}'
-    )
+    writeRuntimeActive(statePath)
+    const codexPayload = JSON.stringify({
+      session_id: 's1',
+      prompt: 'Fix tests',
+      transcript_path: codexOrcaTranscript
+    })
+    const agyPayload = JSON.stringify({
+      conversationId: 'c1',
+      invocationNum: 0,
+      lastUserInput: 'Fix tests',
+      artifactDirectoryPath: agyOrcaArtifact
+    })
+
+    assert.equal(evaluateHook('codex', codexPayload, { statePath, env: {} }), '')
+    assert.equal(evaluateHook('antigravity', agyPayload, { statePath, env: {} }), '{}')
 
     toggleEnabled(statePath)
-    const codexOut = JSON.parse(
-      evaluateHook('codex', JSON.stringify({ session_id: 's1', prompt: 'Fix tests' }), { statePath })
-    )
+    const codexOut = JSON.parse(evaluateHook('codex', codexPayload, { statePath, env: {} }))
     assert.equal(codexOut.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
     assert.match(codexOut.hookSpecificOutput.additionalContext, /\$orchestration/)
 
-    const agyOut = JSON.parse(
-      evaluateHook(
-        'antigravity',
-        JSON.stringify({ conversationId: 'c1', invocationNum: 0, lastUserInput: 'Fix tests' }),
-        { statePath }
-      )
-    )
+    const agyOut = JSON.parse(evaluateHook('antigravity', agyPayload, { statePath, env: {} }))
     assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /\/orchestration/)
 
     // Antigravity skips follow-up tool-loop invocations (invocationNum > 0).
     assert.equal(
       evaluateHook(
         'antigravity',
-        JSON.stringify({ conversationId: 'c1', invocationNum: 2, lastUserInput: 'Fix tests' }),
-        { statePath }
+        JSON.stringify({
+          conversationId: 'c1',
+          invocationNum: 2,
+          lastUserInput: 'Fix tests',
+          artifactDirectoryPath: agyOrcaArtifact
+        }),
+        { statePath, env: {} }
       ),
       '{}'
     )
@@ -140,6 +268,7 @@ describe('orchestration toggle plugin', () => {
   it('stores hashed worker markers separately from enabled state so concurrent toggles cannot race', () => {
     const statePath = join(dir, 'state.json')
     writeStateAtomic({ enabled: true }, statePath)
+    writeRuntimeActive(statePath)
 
     const preamble =
       'Please carry out this task from my Orca coordinator by following the brief I pasted below.\n<pasted_content id="1">\nYou are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour task ID is: t_1\n=== TASK ===\nSECRET_TASK_TEXT\n</pasted_content>'
@@ -153,7 +282,15 @@ describe('orchestration toggle plugin', () => {
     // Worker prompt writes a hashed marker without touching state.json.
     const beforeStateRaw = readFileSync(statePath, 'utf8')
     assert.equal(
-      evaluateHook('codex', JSON.stringify({ session_id: 'worker-1', prompt: preamble }), { statePath }),
+      evaluateHook(
+        'codex',
+        JSON.stringify({
+          session_id: 'worker-1',
+          prompt: preamble,
+          transcript_path: codexOrcaTranscript
+        }),
+        { statePath, env: {} }
+      ),
       ''
     )
     assert.equal(readFileSync(statePath, 'utf8'), beforeStateRaw)
@@ -169,9 +306,15 @@ describe('orchestration toggle plugin', () => {
     toggleEnabled(statePath)
     toggleEnabled(statePath)
     assert.equal(
-      evaluateHook('codex', JSON.stringify({ session_id: 'worker-1', prompt: 'Follow-up message' }), {
-        statePath
-      }),
+      evaluateHook(
+        'codex',
+        JSON.stringify({
+          session_id: 'worker-1',
+          prompt: 'Follow-up message',
+          transcript_path: codexOrcaTranscript
+        }),
+        { statePath, env: {} }
+      ),
       ''
     )
 
@@ -179,16 +322,26 @@ describe('orchestration toggle plugin', () => {
     assert.equal(
       evaluateHook(
         'antigravity',
-        JSON.stringify({ conversationId: 'agy-w1', invocationNum: 0, lastUserInput: briefPointer }),
-        { statePath }
+        JSON.stringify({
+          conversationId: 'agy-w1',
+          invocationNum: 0,
+          lastUserInput: briefPointer,
+          artifactDirectoryPath: agyOrcaArtifact
+        }),
+        { statePath, env: {} }
       ),
       '{}'
     )
     assert.equal(
       evaluateHook(
         'antigravity',
-        JSON.stringify({ conversationId: 'agy-w1', invocationNum: 0, lastUserInput: 'Normal follow-up' }),
-        { statePath }
+        JSON.stringify({
+          conversationId: 'agy-w1',
+          invocationNum: 0,
+          lastUserInput: 'Normal follow-up',
+          artifactDirectoryPath: agyOrcaArtifact
+        }),
+        { statePath, env: {} }
       ),
       '{}'
     )
@@ -201,9 +354,10 @@ describe('orchestration toggle plugin', () => {
           conversationId: 'sub-1',
           rootConversationId: 'root-1',
           invocationNum: 0,
-          lastUserInput: 'Subtask'
+          lastUserInput: 'Subtask',
+          artifactDirectoryPath: agyOrcaArtifact
         }),
-        { statePath }
+        { statePath, env: {} }
       ),
       '{}'
     )

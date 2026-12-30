@@ -2,7 +2,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_STATE_DIR, clearWorkerSessions, resolveStatePath } from '../lib/state-store.mjs'
+import {
+  DEFAULT_STATE_DIR,
+  clearRuntimeActive,
+  clearWorkerSessions,
+  resolveStatePath
+} from '../lib/state-store.mjs'
 import { GEMINI_HOOK_KEY, PLUGIN_ROOT, backupFile, isOurHookCommand, probeCodexHookTrust } from './install.mjs'
 
 function writeJsonAtomic(filePath, value) {
@@ -98,16 +103,22 @@ async function main() {
   const codex = uninstallCodexHookConfig(args.codexHooksPath, { dryRun: args.dryRun, backupDir })
   const gemini = uninstallGeminiHookConfig(args.geminiHooksPath, { dryRun: args.dryRun, backupDir })
   let purgedState = false
+  let purgedRuntimeActive = false
   let clearedWorkers = 0
   if (args.purgeState && !args.dryRun) {
     if (existsSync(args.statePath)) {
       rmSync(args.statePath, { force: true })
       purgedState = true
     }
+    purgedRuntimeActive = clearRuntimeActive(args.statePath, null)
     clearedWorkers = clearWorkerSessions(args.statePath)
   }
   console.log(
-    JSON.stringify({ dryRun: args.dryRun, codex, gemini, purgedState, clearedWorkers }, null, 2)
+    JSON.stringify(
+      { dryRun: args.dryRun, codex, gemini, purgedState, purgedRuntimeActive, clearedWorkers },
+      null,
+      2
+    )
   )
   if (trustInfo?.key) {
     console.log(
