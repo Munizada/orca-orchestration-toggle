@@ -72,8 +72,12 @@ export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT, options = {
         `Plugin path contains unsafe shell characters (${scriptPath}). Move it to a plain path without & | ; ^ ( ) < > \` " '.`
       )
     }
-    // Keep Antigravity command quote-free because Orca wraps it in cmd /c cd /d <dir>&& <cmd>.
-    return `${resolveNodeCommand(platform, execPath)} ${scriptPath} ${provider}`
+    // Leave clean paths unquoted so existing Codex trusted_hash entries never change.
+    // When the path contains spaces (e.g. C:\Users\First Last), quote only the script path
+    // so cmd /c keeps node unquoted at the start and avoids outer-quote stripping.
+    const nodeToken = resolveNodeCommand(platform, execPath)
+    const scriptToken = hasSpacesInPath(scriptPath) ? `"${scriptPath}"` : scriptPath
+    return `${nodeToken} ${scriptToken} ${provider}`
   }
   const nodeToken = resolveNodeCommand(platform, execPath)
   const scriptToken = hasSpacesInPath(scriptPath) ? quotePosix(scriptPath) : scriptPath
@@ -107,6 +111,197 @@ export function resolveOrcaBinary(platform = process.platform) {
   return null
 }
 
+export function findOnPath(names, platform = process.platform) {
+  const list = Array.isArray(names) ? names : [names]
+  const finder = platform === 'win32' ? 'where.exe' : 'which'
+  for (const name of list) {
+    const res = spawnSync(finder, [name], { encoding: 'utf8' })
+    if (!res.error && res.status === 0) {
+      const first = (res.stdout ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean)
+      if (first) {
+        return first
+      }
+    }
+  }
+  return null
+}
+
+export function checkNodeOnPath(platform = process.platform) {
+  const probe =
+    platform === 'win32'
+      ? spawnSync('cmd.exe', ['/d', '/c', 'node', '--version'], { encoding: 'utf8' })
+      : spawnSync('node', ['--version'], { encoding: 'utf8' })
+  return !probe.error && probe.status === 0 ? (probe.stdout ?? '').trim() : null
+}
+
+export function detectEnvironment(options = {}) {
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+  const env = options.env ?? process.env
+  const pathFinder = options.findOnPath ?? ((names) => findOnPath(names, platform))
+  const fileExists = options.existsSync ?? existsSync
+  const nodeOnPath =
+    options.nodeOnPath !== undefined ? options.nodeOnPath : checkNodeOnPath(platform)
+  const orcaBin =
+    options.orcaBin !== undefined ? options.orcaBin : resolveOrcaBinary(platform)
+  const skills = checkOfficialOrchestrationSkills(home)
+
+  const localAppData = env.LOCALAPPDATA ?? join(home, 'AppData', 'Local')
+  const appData = env.APPDATA ?? join(home, 'AppData', 'Roaming')
+
+  const codexNames = platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex']
+  const codexPath = pathFinder(codexNames)
+  const codexManagedCandidates =
+    platform === 'win32'
+      ? [
+          join(appData, 'npm', 'codex.cmd'),
+          join(appData, 'npm', 'codex.exe'),
+          join(home, '.codex', '.sandbox-bin', 'codex.exe'),
+          join(home, '.local', 'bin', 'codex.exe'),
+          join(localAppData, 'OpenAI', 'Codex', 'codex.exe')
+        ]
+      : [
+          join(home, '.local', 'bin', 'codex'),
+          '/opt/homebrew/bin/codex',
+          '/usr/local/bin/codex',
+          join(home, '.codex', '.sandbox-bin', 'codex')
+        ]
+  const codexManaged = codexManagedCandidates.find((candidate) => fileExists(candidate)) ?? null
+  const codexConfigDirExists = fileExists(join(home, '.codex'))
+
+  const agyNames = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy']
+  const agyPath = pathFinder(agyNames)
+  const agyManagedCandidates =
+    platform === 'win32'
+      ? [
+          join(localAppData, 'agy', 'bin', 'agy.exe'),
+          join(home, '.local', 'bin', 'agy.exe'),
+          join(localAppData, 'Programs', 'agy', 'agy.exe')
+        ]
+      : [
+          join(home, '.local', 'bin', 'agy'),
+          '/opt/homebrew/bin/agy',
+          '/usr/local/bin/agy',
+          '/Applications/Antigravity.app/Contents/Resources/bin/agy'
+        ]
+  const agyManaged = agyManagedCandidates.find((candidate) => fileExists(candidate)) ?? null
+  const agyConfigDirExists = fileExists(join(home, '.gemini', 'config'))
+
+  return {
+    platform,
+    home,
+    node: {
+      current: process.version,
+      onPath: nodeOnPath
+    },
+    orca: {
+      cliPath: orcaBin
+    },
+    providers: {
+      codex: {
+        available: Boolean(codexPath || codexManaged),
+        source: codexPath ? 'path' : codexManaged ? 'managed' : codexConfigDirExists ? 'config_only' : 'missing',
+        binaryPath: codexPath ?? codexManaged ?? null,
+        configDirExists: codexConfigDirExists,
+        skillInstalled: skills.codex
+      },
+      antigravity: {
+        available: Boolean(agyPath || agyManaged),
+        source: agyPath ? 'path' : agyManaged ? 'managed' : agyConfigDirExists ? 'config_only' : 'missing',
+        binaryPath: agyPath ?? agyManaged ?? null,
+        configDirExists: agyConfigDirExists,
+        skillInstalled: skills.antigravity
+      }
+    }
+  }
+}
+
+export function installOfficialOrchestrationSkills(orcaBin, providers, options = {}) {
+  const { dryRun = false } = options
+  if (!orcaBin) {
+    return { ok: false, error: 'Orca CLI not found' }
+  }
+  const agents = [...new Set(providers)].filter((p) => p === 'codex' || p === 'antigravity')
+  if (agents.length === 0) {
+    return { ok: true, skipped: true }
+  }
+  const args = ['skills', 'install', '--skill', 'orchestration', '--agent', agents.join(',')]
+  if (dryRun) {
+    args.push('--dry-run')
+  }
+  args.push('--json')
+  const res = spawnSync(orcaBin, args, { encoding: 'utf8' })
+  return {
+    ok: !res.error && res.status === 0,
+    status: res.status,
+    stdout: (res.stdout ?? '').trim(),
+    stderr: (res.stderr ?? '').trim(),
+    args
+  }
+}
+
+export function classifyInstallStatus(input) {
+  const selected = Array.isArray(input.selectedProviders) ? input.selectedProviders : []
+  const reasons = []
+  let anyReady = false
+
+  if (selected.length === 0) {
+    return { status: 'not_ready', reasons: ['no providers selected'] }
+  }
+  if (!input.nodeOnPath) {
+    reasons.push('Node.js not found on PATH')
+  }
+  if (input.runtimeStatus === 'missing' || input.runtimeStatus === 'stale_pid') {
+    reasons.push('Orca plugin is not active')
+  } else if (input.runtimeStatus === 'version_mismatch') {
+    reasons.push('Orca plugin version does not match hook version')
+  } else if (input.orcaPluginInstalled === false) {
+    reasons.push('Orca plugin not installed')
+  }
+
+  for (const provider of selected) {
+    const info = input.providers?.[provider]
+    if (!info) {
+      reasons.push(`${provider}: status unavailable`)
+      continue
+    }
+    const providerReady =
+      info.available !== false &&
+      info.hookInstalled === true &&
+      info.hooksJsonValid !== false &&
+      info.skillInstalled === true &&
+      (provider !== 'codex' || info.trustStatus === 'trusted')
+    if (providerReady) {
+      anyReady = true
+    }
+    if (info.available === false) {
+      reasons.push(`${provider}: CLI binary not found`)
+    }
+    if (info.hooksJsonValid === false) {
+      reasons.push(`${provider}: hooks.json invalid`)
+    } else if (!info.hookInstalled) {
+      reasons.push(`${provider}: hook missing`)
+    }
+    if (!info.skillInstalled) {
+      reasons.push(`${provider}: official orchestration skill missing`)
+    }
+    if (provider === 'codex' && info.hookInstalled && info.trustStatus !== 'trusted') {
+      reasons.push(`codex: hook trust is ${info.trustStatus ?? 'unknown'}`)
+    }
+  }
+
+  if (reasons.length === 0 && anyReady) {
+    return { status: 'complete', reasons: [] }
+  }
+  const hasAnyHook = selected.some((provider) => input.providers?.[provider]?.hookInstalled)
+  return {
+    status: hasAnyHook || anyReady ? 'partial' : 'not_ready',
+    reasons
+  }
+}
 export function checkOfficialOrchestrationSkills(home = homedir()) {
   const codexShared = join(home, '.agents', 'skills', 'orchestration', 'SKILL.md')
   const codexOwn = join(home, '.codex', 'skills', 'orchestration', 'SKILL.md')
@@ -257,12 +452,23 @@ export function installGeminiHookConfig(geminiHooksPath, options = {}) {
   return { changed: true, path: geminiHooksPath, command, backup }
 }
 
-export function probeCodexHookTrust(cwd = process.cwd(), pluginRoot = PLUGIN_ROOT) {
+export function probeCodexHookTrust(cwd = process.cwd(), pluginRoot = PLUGIN_ROOT, codexBin = null) {
   return new Promise((resolvePromise) => {
-    const child =
-      process.platform === 'win32'
-        ? spawn('cmd.exe', ['/d', '/c', 'codex', 'app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
-        : spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
+    const resolvedBin = codexBin || 'codex'
+    let child
+    if (process.platform === 'win32') {
+      if (resolvedBin.toLowerCase().endsWith('.exe')) {
+        child = spawn(resolvedBin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
+      } else {
+        const target = hasSpacesInPath(resolvedBin) ? `"${resolvedBin}"` : resolvedBin
+        child = spawn('cmd.exe', ['/d', '/c', `${target} app-server`], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsVerbatimArguments: true
+        })
+      }
+    } else {
+      child = spawn(resolvedBin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
+    }
     let buf = ''
     const timer = setTimeout(() => {
       child.kill()

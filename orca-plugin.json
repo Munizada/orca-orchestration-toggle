@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "orchestration-toggle",
   "name": "Orchestration Toggle",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Global ON/OFF status bar toggle for Orca's official orchestration skill via native Codex (UserPromptSubmit) and Antigravity (PreInvocation) hooks.",
   "repository": "https://github.com/Munizada/orca-orchestration-toggle",
   "license": "MIT",
@@ -13,8 +13,17 @@
   },
   "pluginApi": 1,
   "main": "main.mjs",
-  "capabilities": [],
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    }
+  ],
   "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
     "commands": [
       {
         "id": "toggle",

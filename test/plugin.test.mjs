@@ -13,6 +13,7 @@ import {
   migrateLegacyWorkerSessions,
   readRuntimeActive,
   readStateStrict,
+  setProviders,
   toggleEnabled,
   writeRuntimeActive,
   writeStateAtomic
@@ -21,11 +22,14 @@ import {
   isOrcaDispatchedWorkerPrompt,
   shouldInvokeOrchestration
 } from '../lib/orchestration-logic.mjs'
+import { resolveFocusedHostState, statusPayload } from '../main.mjs'
 import { evaluateHook } from '../scripts/hook.mjs'
 import {
   GEMINI_HOOK_KEY,
   buildHookCommand,
   checkOfficialOrchestrationSkills,
+  classifyInstallStatus,
+  detectEnvironment,
   installCodexHookConfig,
   installGeminiHookConfig,
   rotateBackups
@@ -494,5 +498,170 @@ describe('orchestration toggle plugin', () => {
     const check = checkOfficialOrchestrationSkills(fakeHome)
     assert.equal(check.codex, true)
     assert.equal(check.antigravity, false)
+  })
+
+  it('quotes Windows paths with spaces without altering clean paths', () => {
+    const clean = buildHookCommand('codex', 'C:/Users/alice/orca-orchestration-toggle', {
+      platform: 'win32',
+      nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe'
+    })
+    assert.equal(clean, 'node C:/Users/alice/orca-orchestration-toggle/scripts/hook.mjs codex')
+
+    const spaced = buildHookCommand('antigravity', 'C:/Users/Joao Silva/orca-orchestration-toggle', {
+      platform: 'win32',
+      nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe'
+    })
+    assert.equal(
+      spaced,
+      'node "C:/Users/Joao Silva/orca-orchestration-toggle/scripts/hook.mjs" antigravity'
+    )
+    assert.equal(spaced.startsWith('node '), true)
+    assert.equal(spaced.endsWith(' antigravity'), true)
+  })
+
+  it('preserves selected providers across toggles and suppresses unselected hooks', () => {
+    const statePath = join(dir, 'state.json')
+    writeRuntimeActive(statePath)
+    ensureStateFile(statePath)
+    setProviders(['antigravity'], statePath)
+    toggleEnabled(statePath)
+    assert.deepEqual(readStateStrict(statePath)?.providers, ['antigravity'])
+
+    const codexOut = evaluateHook(
+      'codex',
+      JSON.stringify({ session_id: 's1', prompt: 'hello', transcript_path: codexOrcaTranscript }),
+      { statePath, env: {} }
+    )
+    assert.equal(codexOut, '')
+
+    const agyOut = JSON.parse(
+      evaluateHook(
+        'antigravity',
+        JSON.stringify({
+          conversationId: 'c1',
+          invocationNum: 0,
+          lastUserInput: 'hello',
+          artifactDirectoryPath: agyOrcaArtifact
+        }),
+        { statePath, env: {} }
+      )
+    )
+    assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /\/orchestration/)
+
+    // Toggling OFF and back ON keeps provider scope intact.
+    toggleEnabled(statePath)
+    toggleEnabled(statePath)
+    assert.deepEqual(readStateStrict(statePath)?.providers, ['antigravity'])
+  })
+
+  it('detects agents outside PATH and distinguishes complete vs partial installs', () => {
+    const fakeHome = join(dir, 'John Doe')
+    const agyManaged = join(fakeHome, 'AppData', 'Local', 'agy', 'bin', 'agy.exe')
+    const codexManaged = join(fakeHome, '.codex', '.sandbox-bin', 'codex.exe')
+    const existing = new Set([
+      agyManaged,
+      codexManaged,
+      join(fakeHome, '.codex'),
+      join(fakeHome, '.gemini', 'config')
+    ])
+    const envInfo = detectEnvironment({
+      platform: 'win32',
+      home: fakeHome,
+      env: {
+        LOCALAPPDATA: join(fakeHome, 'AppData', 'Local'),
+        APPDATA: join(fakeHome, 'AppData', 'Roaming')
+      },
+      nodeOnPath: 'v24.19.0',
+      orcaBin: 'C:/Orca/orca.exe',
+      findOnPath: () => null,
+      existsSync: (target) => existing.has(target)
+    })
+    assert.equal(envInfo.providers.codex.available, true)
+    assert.equal(envInfo.providers.codex.source, 'managed')
+    assert.equal(envInfo.providers.antigravity.available, true)
+    assert.equal(envInfo.providers.antigravity.source, 'managed')
+
+    const complete = classifyInstallStatus({
+      selectedProviders: ['antigravity'],
+      nodeOnPath: true,
+      runtimeStatus: 'active',
+      orcaPluginInstalled: true,
+      providers: {
+        codex: { available: false, hookInstalled: false, skillInstalled: false },
+        antigravity: {
+          available: true,
+          hookInstalled: true,
+          hooksJsonValid: true,
+          skillInstalled: true
+        }
+      }
+    })
+    assert.equal(complete.status, 'complete')
+    assert.deepEqual(complete.reasons, [])
+
+    const partial = classifyInstallStatus({
+      selectedProviders: ['codex', 'antigravity'],
+      nodeOnPath: true,
+      runtimeStatus: 'active',
+      orcaPluginInstalled: true,
+      providers: {
+        codex: {
+          available: true,
+          hookInstalled: true,
+          hooksJsonValid: true,
+          skillInstalled: false,
+          trustStatus: 'untrusted'
+        },
+        antigravity: {
+          available: true,
+          hookInstalled: true,
+          hooksJsonValid: true,
+          skillInstalled: true
+        }
+      }
+    })
+    assert.equal(partial.status, 'partial')
+    assert.equal(partial.reasons.some((r) => r.includes('skill missing')), true)
+    assert.equal(partial.reasons.some((r) => r.includes('trust is untrusted')), true)
+  })
+
+  it('never claims remote activation when focused workspace is remote or unconfirmed', async () => {
+    const makeOrca = (context, workspaces) => ({
+      host: {
+        has: () => true,
+        call: async (method) => {
+          if (method === 'workspace.readContext') return context
+          if (method === 'workspace.list') return { workspaces }
+          throw new Error(`unexpected ${method}`)
+        }
+      }
+    })
+
+    const remoteHost = await resolveFocusedHostState(
+      makeOrca({ workspaceId: 'ws-ssh' }, [{ id: 'ws-ssh', hostId: 'ssh:workbox' }])
+    )
+    assert.deepEqual(remoteHost, { scope: 'remote', hostId: 'ssh:workbox' })
+    const remoteBtn = statusPayload(true, [], remoteHost)
+    assert.equal(remoteBtn.text, 'Orchestration: ON (local)')
+    assert.equal(remoteBtn.tone, 'warning')
+    assert.match(remoteBtn.tooltip, /ssh:workbox/)
+
+    // Missing focused row (e.g. paired remote server gap) stays conservatively "unknown".
+    const unknownHost = await resolveFocusedHostState(
+      makeOrca({ workspaceId: 'ws-paired' }, [{ id: 'ws-other', hostId: 'local' }])
+    )
+    assert.deepEqual(unknownHost, { scope: 'unknown', hostId: null })
+    const unknownBtn = statusPayload(true, [], unknownHost)
+    assert.equal(unknownBtn.text, 'Orchestration: ON (local)')
+    assert.equal(unknownBtn.tone, 'warning')
+
+    // Local workspace or local project-group folder (hostId null) renders normal ON.
+    const localHost = await resolveFocusedHostState(
+      makeOrca({ workspaceId: 'ws-local' }, [{ id: 'ws-local', hostId: null }])
+    )
+    assert.deepEqual(localHost, { scope: 'local', hostId: 'local' })
+    assert.equal(statusPayload(true, [], localHost).text, 'Orchestration: ON')
+    assert.equal(statusPayload(true, [], localHost).tone, 'accent')
+    assert.equal(statusPayload(false, [], remoteHost).text, 'Orchestration: OFF')
   })
 })

@@ -175,6 +175,9 @@ export function evaluateHook(provider, rawStdin, options = {}) {
     if (!state.enabled || !shouldInvokeOrchestration(ctx.prompt)) {
       return formatHookOutput(provider, null)
     }
+    if (Array.isArray(state.providers) && !state.providers.includes(provider)) {
+      return formatHookOutput(provider, null)
+    }
     return formatHookOutput(provider, orchestrationInstruction(provider))
   } catch {
     return formatHookOutput(provider, null)

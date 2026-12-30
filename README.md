@@ -15,21 +15,23 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
 | Windows 11 + Orca `1.4.326` + Codex `0.180.0` | **Experimentally confirmed** | Live status bar toggle, `ON`/`OFF` turn injection, real worker round-trip, anti-recursion |
 | Windows 11 + Orca `1.4.326` + Antigravity `1.6.5` | **Experimentally confirmed** | Live status bar toggle, `ON`/`OFF` turn injection, isolated `agy acp` tests |
 | Ubuntu / macOS | **CI unit tests only** | GitHub Actions passes `node --test`; live Orca UI not yet verified on these OSes |
+| Paired client ↔ remote Orca server | **Unit-tested host guard** | Remote/unconfirmed workspaces show `ON (local)` instead of falsely claiming remote activation; live laptop ↔ server test pending |
 | Claude Code | **Unsupported (deferred)** | Not wired yet |
-| Remote SSH / WSL sessions | **Unsupported** | Remote hosts cannot run desktop hook paths |
+| Remote SSH / WSL workspaces | **Unsupported (flagged `ON (local)`)** | Remote hosts cannot run desktop hook paths |
 
 ## How it works
-- **Official Orca plugin** (`orca-plugin.json` + `main.mjs`): contributes a clickable status bar item via `statusBar.update` (`capabilities: []`, zero extra permissions, zero AI calls).
+- **Official Orca plugin** (`orca-plugin.json` + `main.mjs`): contributes a clickable status bar item via `statusBar.update` using minimal **`workspace:read`** permission (reads focused workspace `hostId` and listens to `workspace.changed`; zero network, zero AI calls).
   - `Orchestration: OFF` — disabled (neutral).
-  - `Orchestration: ON` — enabled and local checks passed (accent).
-  - `Orchestration: ON !` — enabled, but a local issue was detected (warning tooltip lists the cause + `node scripts/doctor.mjs`). Checks run on plugin activation and when toggling `ON` — no background polling.
+  - `Orchestration: ON` — enabled on a local workspace and local checks passed (accent).
+  - `Orchestration: ON !` — enabled locally, but an issue was detected for a **selected** provider (warning tooltip lists the cause + `node scripts/doctor.mjs`). Checks run on activate and toggle `ON` — no background polling.
+  - `Orchestration: ON (local)` — enabled only on this host, while the focused workspace is remote (`ssh:…` / `runtime:…`) or could not be confirmed (e.g. paired remote server). Never claims remote activation.
 - **Native provider hooks** (`scripts/hook.mjs`):
   - **Codex:** `UserPromptSubmit` (`$orchestration`).
   - **Antigravity:** `PreInvocation` (`invocationNum === 0`, `/orchestration`).
 - **Orca-only session isolation:** standalone Codex Desktop / `codex-tui` / Antigravity app / IDE / CLI sessions are ignored. Hooks inject only when the session carries `ORCA_PANE_KEY` / `ORCA_AGENT_PANE`, Codex `session_meta.payload.originator` starts with `orca`, or Antigravity's `artifactDirectoryPath`/`transcriptPath` contains `agy-sessions`.
 - **Runtime & version guard (`runtime-active.json`):** while active, the Orca worker writes `~/.orca/orchestration-toggle/runtime-active.json` (`{ version, pid, startedAt }`) and removes it on `deactivate()` (matched by PID). Hooks fail closed when the plugin is disabled in Orca Settings, the worker PID is dead, or the hook version differs from the running plugin version.
 - **Race-free local persistence:**
-  - `~/.orca/orchestration-toggle/state.json` stores only `{ version, enabled, updatedAt }` (defaults to `OFF`, written atomically).
+  - `~/.orca/orchestration-toggle/state.json` stores only `{ version, enabled, updatedAt, providers? }` (defaults to `OFF`, written atomically; `providers` tracks selected scope so unselected agents never trigger false `!` warnings).
   - `~/.orca/orchestration-toggle/worker-sessions/<sha256>` stores empty marker files (capped at 200) for dispatched worker sessions so parallel workers never race with toggle clicks and raw session IDs/prompt text are never written.
 - **Fail-closed anti-recursion:** skips dispatched worker prompts (official preamble and Windows brief pointer), nested Antigravity subagents (`rootConversationId !== conversationId`), previously seen worker sessions, and any error/missing identity.
 - **Token-lean:** when `ON`, injects a single ~48-token hint telling the agent to use Orca's official orchestration skill only when delegation brings real benefit (never re-injecting `SKILL.md`, never changing configured models/effort/limits). When `OFF`, emits nothing / `{}`.
@@ -38,7 +40,10 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
 - **Official Orca** `>= 1.4.300` (running during setup).
 - **Node.js** `>= 20` on `PATH` (when `process.execPath` has no spaces/unsafe chars, its absolute path is pinned automatically).
 - **Official `orchestration` skill** installed for Codex and/or Antigravity (via Orca **Settings → Orchestration**).
-- **Windows:** clone to a path **without spaces** or shell metacharacters (`& | ; ^ ( ) < > \` " '`), e.g. `C:\tools\orca-orchestration-toggle`, because Antigravity runs hooks through `cmd /c`.
+- **Windows paths with spaces:** supported (`node "C:/Users/First Last/.../hook.mjs" <provider>` — quotes are added only when spaces exist, keeping clean paths byte-identical for existing Codex `trusted_hash` entries). Shell metacharacters (`& | ; ^ ( ) < > \` " '`) are still rejected.
+
+## Client ↔ Remote Orca Server
+When connecting from a laptop to a remote Orca server (`orca environment add`), install this plugin **on the server host** that runs the agents (`orca plugin install --environment <name>`, or run `setup` directly on that server). Installing only on the client laptop affects only the client's local state; `Orchestration: ON (local)` warns whenever a workspace is remote or unconfirmed.
 
 ## Install
 
@@ -46,6 +51,7 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
 ```powershell
 git clone https://github.com/Munizada/orca-orchestration-toggle.git C:\tools\orca-orchestration-toggle
 cd C:\tools\orca-orchestration-toggle
+.\setup.ps1 -CheckOnly   # optional: inspect prerequisites, agents, and skills first
 .\setup.ps1
 ```
 
@@ -53,15 +59,19 @@ cd C:\tools\orca-orchestration-toggle
 ```bash
 git clone https://github.com/Munizada/orca-orchestration-toggle.git
 cd orca-orchestration-toggle
+node scripts/setup.mjs --check-only
 node scripts/setup.mjs
 ```
 
+Useful flags: `--providers codex`, `--providers antigravity`, `--providers codex,antigravity`, `--install-skills` (explicitly invokes official `orca skills install --skill orchestration`), `--approve-codex-hook`, `--approve-orca-plugin`, `--check-only`.
+
 The setup script:
-1. Runs `node --test test/plugin.test.mjs`.
-2. Creates `~/.orca/orchestration-toggle/state.json` (`OFF` if missing; migrates legacy `workerSessions` while preserving `enabled`).
-3. Idempotently registers Codex and Antigravity hooks with rotated backups (preserving all existing hooks) and checks that the official `orchestration` skill exists.
-4. Queries Codex `hooks/list` and **asks for explicit confirmation** before appending `trusted_hash` to `~/.codex/config.toml` (or pass `--approve-codex-hook`). Warns if an older `codex` process is still running.
-5. Enables plugins in Orca and **asks for explicit confirmation** before approving the printed fingerprint (or pass `--approve-orca-plugin`).
+1. Detects Node on `PATH`, Orca CLI, Codex/Antigravity binaries (both on `PATH` and common managed paths like `%LOCALAPPDATA%\agy\bin\agy.exe` and `~/.codex/.sandbox-bin/codex.exe`), and official `orchestration` skills.
+2. Lets you choose which providers to configure (saving `providers` in `state.json`).
+3. Runs `node --test test/plugin.test.mjs`.
+4. Idempotently registers hooks only for selected providers with rotated backups (preserving all existing hooks) and offers to install missing official skills via `orca skills install` (never silently).
+5. Queries Codex `hooks/list` (when selected) and **asks for explicit confirmation** before appending `trusted_hash` to `~/.codex/config.toml` (or pass `--approve-codex-hook`). Warns if an older `codex` process is still running.
+6. Enables plugins in Orca and **asks for explicit confirmation** before approving the printed fingerprint (including `workspace:read` on upgrade from `1.0.x`), then reports **`COMPLETE`** vs **`PARTIAL`** with every pending item.
 
 > **Note for Codex:** already-running `codex app-server` processes do not reload `hooks.json` or `config.toml`. Stop any idle older `codex` process (or restart Orca) once after initial install.
 
@@ -95,7 +105,7 @@ orca plugin uninstall local.orchestration-toggle
 Pass `--purge-state` / `-PurgeState` to also remove `state.json`, `runtime-active.json`, and `worker-sessions/`. Backups stay in `~/.orca/orchestration-toggle/backups/` (newest 5 per file). The uninstaller prints the exact `[hooks.state.'...']` header if you want to remove the trust entry from `~/.codex/config.toml` manually.
 
 ## Security & privacy
-- `capabilities: []` in `orca-plugin.json`.
+- Minimal capability: `workspace:read` only (to detect whether the focused workspace runs on a remote host via `hostId` / `workspace.changed`). No write, terminal, secret, or network capabilities.
 - Zero network calls, telemetry, or extra AI calls.
 - Never stores prompt text, transcripts, or credentials (worker markers are empty SHA-256-named files).
 - Never silently modifies `~/.codex/config.toml` or self-approves Orca plugin fingerprints.
