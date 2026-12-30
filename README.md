@@ -1,23 +1,29 @@
 # Orca Orchestration Toggle
 
-Botão global **`Orchestration: OFF / ON`** na barra de status oficial do **Orca ADE**, sem fork, sem patch no app e preservando 100% das atualizações automáticas.
+A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar toggle for **Orca ADE** — no fork, no app patches, and official auto-updates stay intact.
 
-## Como funciona
-- **Plugin oficial** (`orca-plugin.json` + `main.mjs`): usa `StatusBarItemContribution` + `statusBar.update` com `capabilities: []` (zero permissões extras, zero chamadas próprias de IA).
-- **Hooks nativos dos provedores** (`scripts/hook.mjs`):
-  - **Codex**: `UserPromptSubmit` (`$orchestration`).
-  - **Antigravity**: `PreInvocation` (`invocationNum === 0`, `/orchestration`).
-- **Estado compartilhado** (`~/.orca/orchestration-toggle/state.json`): começa em `OFF`, gravação atômica, persiste ao reiniciar o Orca. Armazena apenas `enabled`, `updatedAt` e UUIDs opacos (limite de 200) — **nunca salva texto de mensagens nem credenciais**.
-- **Anti-recursão (fail-closed)**: bloqueia ativação em workers (preâmbulo oficial, brief pointer Windows, subagentes com `rootConversationId` diferente e sessões worker já vistas). Em qualquer erro/estado inválido, não injeta nada.
-- **Economia de tokens**: instrução de ativação mínima (~48 tokens), nunca reinjeta a `SKILL.md` inteira, respeita modelos/esforço/limites do Orca e não cria workers para tarefas triviais. Quando `OFF`, retorna saída vazia/`{}` (zero tokens extras).
+![Orca status bar toggle preview](assets/status-bar.png)
 
-## Pré-requisitos
-- **Orca oficial** `>= 1.4.300` (aberto durante o setup).
-- **Node.js** `>= 20` no `PATH`.
-- **Skill oficial `orchestration`** já instalada no Orca para o provedor usado (este projeto **não** cria outra skill).
-- **Windows:** clone em um caminho **sem espaços** nem caracteres especiais (`& | ; ^ ( ) < > " '`), por exemplo `C:\tools\orca-orchestration-toggle`, por causa do `cmd /c` nos hooks do Antigravity.
+> **Scope:** Supports **local** **Codex** (`UserPromptSubmit`) and **Antigravity** (`PreInvocation`) Native Chat sessions on official Orca `>= 1.4.300`. Claude Code, SSH, and WSL remote sessions are not yet supported. This plugin **does not** create a custom orchestration system or skill — it reuses Orca's official `orchestration` skill.
 
-## Instalação (1 comando)
+## How it works
+- **Official Orca plugin** (`orca-plugin.json` + `main.mjs`): contributes a clickable `Orchestration: OFF/ON` status bar item using `statusBar.update` with `capabilities: []` (zero extra host permissions, zero AI calls).
+- **Native provider hooks** (`scripts/hook.mjs`):
+  - **Codex:** `UserPromptSubmit` (`$orchestration`).
+  - **Antigravity:** `PreInvocation` (`invocationNum === 0`, `/orchestration`).
+- **Race-free local persistence:**
+  - `~/.orca/orchestration-toggle/state.json` stores only `{ version, enabled, updatedAt }` (defaults to `OFF`, written atomically).
+  - `~/.orca/orchestration-toggle/worker-sessions/<sha256>` stores empty marker files (capped at 200) for dispatched worker sessions so parallel workers never race with toggle clicks and raw session IDs/prompt text are never written.
+- **Fail-closed anti-recursion:** skips dispatched worker prompts (official preamble and Windows brief pointer), nested Antigravity subagents (`rootConversationId !== conversationId`), previously seen worker sessions, and any error/missing identity.
+- **Token-lean:** when `ON`, injects a single ~48-token hint telling the agent to use Orca's official orchestration skill only when delegation brings real benefit (never re-injecting `SKILL.md`, never changing configured models/effort/limits). When `OFF`, emits nothing / `{}`.
+
+## Prerequisites
+- **Official Orca** `>= 1.4.300` (running during setup).
+- **Node.js** `>= 20` on `PATH` (when `process.execPath` has no spaces/unsafe chars, its absolute path is pinned automatically).
+- **Official `orchestration` skill** installed for Codex and/or Antigravity (via Orca **Settings → Orchestration**).
+- **Windows:** clone to a path **without spaces** or shell metacharacters (`& | ; ^ ( ) < > \` " '`), e.g. `C:\tools\orca-orchestration-toggle`, because Antigravity runs hooks through `cmd /c`.
+
+## Install (1 command)
 
 ### Windows (PowerShell)
 ```powershell
@@ -26,60 +32,68 @@ cd C:\tools\orca-orchestration-toggle
 .\setup.ps1
 ```
 
-### Qualquer sistema (Node)
+### macOS / Linux / any OS (Node)
 ```bash
 git clone https://github.com/Munizada/orca-orchestration-toggle.git
 cd orca-orchestration-toggle
 node scripts/setup.mjs
 ```
 
-O instalador guiado:
-1. Executa os testes unitários (`node --test`).
-2. Cria `~/.orca/orchestration-toggle/state.json` em `OFF` (preservando se já existir).
-3. Registra os hooks em `~/.codex/hooks.json` e `~/.gemini/config/hooks.json` de forma idempotente, com backup automático e preservando seus hooks existentes.
-4. Consulta o `hooks/list` do Codex e **pede sua confirmação explícita** antes de gravar o `trusted_hash` em `~/.codex/config.toml` (Opção A; ou passe `-ApproveCodexHook` / `--approve-codex-hook`).
-5. Ativa o sistema de plugins no Orca e **pede confirmação** antes de aprovar o fingerprint exibido pelo Orca (ou passe `-ApproveOrcaPlugin` / `--approve-orca-plugin`).
+The interactive setup:
+1. Runs `node --test test/plugin.test.mjs`.
+2. Creates `~/.orca/orchestration-toggle/state.json` (`OFF` if missing; migrates legacy `workerSessions` while preserving `enabled`).
+3. Idempotently registers Codex and Antigravity hooks with rotated backups (preserving all existing hooks) and checks that the official `orchestration` skill exists.
+4. Queries Codex `hooks/list` and **asks for explicit confirmation** before appending `trusted_hash` to `~/.codex/config.toml` (or pass `--approve-codex-hook`). Warns if an older `codex` process is still running.
+5. Enables plugins in Orca and **asks for explicit confirmation** before approving the printed fingerprint (or pass `--approve-orca-plugin`).
 
-> **Importante (Codex):** se já houver um `codex.exe` rodando antes da instalação, ele não recarrega `hooks.json`/`config.toml` até ser reiniciado. Encerre o processo antigo (quando não houver turno ativo) ou reinicie o Orca.
+> **Note for Codex:** already-running `codex app-server` processes do not reload `hooks.json` or `config.toml`. Stop any idle older `codex` process (or restart Orca) once after initial install.
 
-## Atualizar
+## Diagnostics & false-positive recovery
+```bash
+node scripts/doctor.mjs
+node scripts/doctor.mjs --json
+node scripts/doctor.mjs --clear-workers   # clears worker markers if a pasted preamble blocked a normal chat
+```
+
+## Update
 ```powershell
 git pull
 .\setup.ps1
 ```
+*(If Orca was installed with a fixed copy rather than `--dev`, bumping the plugin version or re-running `orca plugin install` ensures Orca runs the latest `main.mjs` alongside `hook.mjs`.)*
 
-## Desinstalar
-Remove apenas os hooks e o plugin deste projeto, preservando todos os outros hooks:
+## Uninstall
+Removes only this plugin's hooks (preserving all other hooks) and optionally uninstalls the plugin from Orca and deletes state:
 
 ```powershell
 # Windows
 .\uninstall.ps1 -RemovePlugin
 
-# Ou com Node + Orca CLI
+# Any OS
 node scripts/uninstall.mjs
 orca plugin uninstall local.orchestration-toggle
 ```
 
-Adicione `-PurgeState` / `--purge-state` para apagar também `~/.orca/orchestration-toggle/state.json`. Backups ficam em `~/.orca/orchestration-toggle/backups/`.
+Pass `--purge-state` / `-PurgeState` to also remove `state.json` and `worker-sessions/`. Backups stay in `~/.orca/orchestration-toggle/backups/` (rotated to the newest 5 per file). The uninstaller also prints the exact `[hooks.state.'...']` header if you want to remove the trust entry from `~/.codex/config.toml` manually.
 
-## Segurança e privacidade
-- **Zero permissões extras no Orca:** `capabilities: []` no `orca-plugin.json`.
-- **Zero chamadas de rede ou IA:** o plugin e os hooks funcionam 100% localmente.
-- **Zero coleta de conteúdo:** `~/.orca/orchestration-toggle/state.json` guarda apenas `enabled`, `updatedAt` e UUIDs opacos de sessão (limite de 200) — nunca texto de mensagens nem credenciais.
-- **Aprovação explícita:** `setup.mjs` nunca grava `~/.codex/config.toml` nem aprova o plugin no Orca sem confirmação explícita do usuário (e sempre cria backup antes de editar `hooks.json`/`config.toml`).
-- **Fail-closed:** em erro de leitura/parse, ausência de `session_id`/`conversationId` ou prompt de worker detectado, o hook não injeta nada.
-- **Caminho seguro:** o instalador recusa caminhos contendo metacaracteres de shell (`& | ; ^ ( ) < > \` " '`) ao registrar os hooks.
+## Security & privacy
+- `capabilities: []` in `orca-plugin.json`.
+- Zero network calls, telemetry, or extra AI calls.
+- Never stores prompt text, transcripts, or credentials (worker markers are empty SHA-256-named files).
+- Never silently modifies `~/.codex/config.toml` or self-approves Orca plugin fingerprints.
+- Fail-closed hook evaluation + rejection of unsafe shell metacharacters in hook paths.
 
-## Limitações conhecidas
-- **Toggle global:** o SDK oficial do Orca só permite itens globais na barra de status (não por aba/conversa).
-- **Aprovação inicial do Codex:** é feita uma única vez na instalação; atualizações normais do Orca não exigem repetir o processo.
-- **Compatibilidade futura:** depende do contrato público `pluginApi: 1` do Orca e dos formatos de hook nativos do Codex e do Antigravity.
+## Known limitations
+- **Global toggle:** Orca's plugin SDK (`statusBar.update`) is global, not per-tab/conversation (tracked upstream in [stablyai/orca#94180](https://github.com/stablyai/orca/issues/94180)).
+- **Local-only:** remote SSH/WSL sessions cannot invoke desktop hook paths.
+- **Leading `/path` and `$VAR`:** prompts starting with `/<nonspace>` or `$<nonspace>` (or already containing `/orchestration` / `$orchestration`) are intentionally skipped to avoid shadowing slash commands, explicit skills, paths, or variables.
+- **Codex trust index:** Codex keys trust entries by positional index (`user_prompt_submit:1:0`). Reordering hooks above ours requires re-approving the entry; run `node scripts/doctor.mjs` to detect this immediately.
 
-## Testes
+## Tests
 ```bash
 node --test test/plugin.test.mjs
 orca plugin validate .
 ```
 
-## Licença
+## License
 [MIT](LICENSE)

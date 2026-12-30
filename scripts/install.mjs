@@ -1,5 +1,15 @@
-import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -7,6 +17,7 @@ import { DEFAULT_STATE_DIR, ensureStateFile, resolveStatePath } from '../lib/sta
 
 export const GEMINI_HOOK_KEY = 'orca-orchestration-toggle'
 export const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+export const MAX_BACKUPS_PER_LABEL = 5
 
 const LEGACY_MARKERS = [
   'orca-orchestration-toggle-plugin/scripts/hook.mjs',
@@ -34,15 +45,137 @@ export function hasUnsafeHookPathChars(targetPath) {
   return /[&|;^()<>`"']/.test(targetPath)
 }
 
-export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT) {
-  const scriptPath = normalizedHookScriptPath(pluginRoot)
-  if (hasUnsafeHookPathChars(scriptPath)) {
-    throw new Error(
-      `Caminho do plugin contém caracteres inseguros para execução em shell (${scriptPath}). Mova para uma pasta simples sem & | ; ^ ( ) < > \` " '.`
-    )
+function quotePosix(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+export function resolveNodeCommand(platform = process.platform, execPath = process.execPath) {
+  const normalized = execPath.replaceAll('\\', '/')
+  if (normalized && !hasSpacesInPath(normalized) && !hasUnsafeHookPathChars(normalized)) {
+    return normalized
   }
-  // Keep Antigravity command quote-free because Orca wraps it in cmd /c cd /d <dir>&& <cmd>.
-  return `node ${scriptPath} ${provider}`
+  return platform === 'win32' ? 'node' : quotePosix(execPath)
+}
+
+export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT, options = {}) {
+  const platform = options.platform ?? process.platform
+  const execPath = options.nodeExecPath ?? process.execPath
+  const scriptPath = normalizedHookScriptPath(pluginRoot)
+  if (platform === 'win32') {
+    if (hasUnsafeHookPathChars(scriptPath)) {
+      throw new Error(
+        `Plugin path contains unsafe shell characters (${scriptPath}). Move it to a plain path without & | ; ^ ( ) < > \` " '.`
+      )
+    }
+    // Keep Antigravity command quote-free because Orca wraps it in cmd /c cd /d <dir>&& <cmd>.
+    return `${resolveNodeCommand(platform, execPath)} ${scriptPath} ${provider}`
+  }
+  const nodeToken = resolveNodeCommand(platform, execPath)
+  const scriptToken = hasSpacesInPath(scriptPath) ? quotePosix(scriptPath) : scriptPath
+  return `${nodeToken} ${scriptToken} ${provider}`
+}
+
+export function resolveOrcaBinary(platform = process.platform) {
+  const candidates =
+    platform === 'win32'
+      ? [
+          'orca.exe',
+          'orca',
+          join(
+            process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'),
+            'Programs',
+            'Orca',
+            'resources',
+            'bin',
+            'orca.exe'
+          )
+        ]
+      : ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca']
+  for (const candidate of candidates) {
+    if (candidate.includes('/') || candidate.includes('\\')) {
+      if (existsSync(candidate)) return candidate
+      continue
+    }
+    const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' })
+    if (!probe.error && probe.status === 0) return candidate
+  }
+  return null
+}
+
+export function checkOfficialOrchestrationSkills(home = homedir()) {
+  const codexShared = join(home, '.agents', 'skills', 'orchestration', 'SKILL.md')
+  const codexOwn = join(home, '.codex', 'skills', 'orchestration', 'SKILL.md')
+  const antigravity = join(home, '.gemini', 'config', 'skills', 'orchestration', 'SKILL.md')
+  return {
+    codex: existsSync(codexShared) || existsSync(codexOwn),
+    antigravity: existsSync(antigravity),
+    paths: {
+      codexShared,
+      codexOwn,
+      antigravity
+    }
+  }
+}
+
+export function detectStaleCodexProcesses(referenceMtimeMs, platform = process.platform) {
+  if (!referenceMtimeMs) {
+    return []
+  }
+  if (platform === 'win32') {
+    const res = spawnSync(
+      'powershell',
+      [
+        '-NoProfile',
+        '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name = 'codex.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToUniversalTime().ToString('o'))\" }"
+      ],
+      { encoding: 'utf8' }
+    )
+    return (res.stdout ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .flatMap((line) => {
+        const [pid, iso] = line.split('|')
+        const startedMs = Date.parse(iso ?? '')
+        return pid && Number.isFinite(startedMs) && startedMs < referenceMtimeMs
+          ? [{ pid: Number(pid), startedAt: iso }]
+          : []
+      })
+  }
+  const res = spawnSync('ps', ['-eo', 'pid=,lstart=,comm='], { encoding: 'utf8' })
+  return (res.stdout ?? '')
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const match = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*)$/.exec(
+        line
+      )
+      if (!match || !/(?:^|\/)codex$/.test(match[3].trim())) {
+        return []
+      }
+      const startedMs = Date.parse(match[2])
+      return Number.isFinite(startedMs) && startedMs < referenceMtimeMs
+        ? [{ pid: Number(match[1]), startedAt: new Date(startedMs).toISOString() }]
+        : []
+    })
+}
+
+export function rotateBackups(backupDir, label, keep = MAX_BACKUPS_PER_LABEL) {
+  if (!existsSync(backupDir)) {
+    return
+  }
+  const prefix = `${label}.`
+  const entries = readdirSync(backupDir)
+    .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
+    .map((name) => ({ full: join(backupDir, name), mtimeMs: statSync(join(backupDir, name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const stale of entries.slice(keep)) {
+    try {
+      rmSync(stale.full, { force: true })
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
 }
 
 function writeJsonAtomic(filePath, value) {
@@ -52,7 +185,7 @@ function writeJsonAtomic(filePath, value) {
   renameSync(tmp, filePath)
 }
 
-function backupOnce(filePath, backupDir, label) {
+export function backupFile(filePath, backupDir, label) {
   if (!existsSync(filePath)) {
     return null
   }
@@ -60,6 +193,7 @@ function backupOnce(filePath, backupDir, label) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const target = join(backupDir, `${label}.${stamp}.bak`)
   copyFileSync(filePath, target)
+  rotateBackups(backupDir, label)
   return target
 }
 
@@ -70,7 +204,7 @@ function readJsonObject(filePath) {
   const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')
   const parsed = JSON.parse(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`JSON raiz inválido (esperado objeto): ${filePath}`)
+    throw new Error(`Invalid root JSON (expected object): ${filePath}`)
   }
   return parsed
 }
@@ -93,7 +227,7 @@ export function installCodexHookConfig(codexHooksPath, options = {}) {
     hooks: [{ type: 'command', command, timeout: 5 }]
   })
   const next = { ...doc, hooks: { ...hooks, UserPromptSubmit: groups } }
-  const backup = dryRun ? null : backupOnce(codexHooksPath, backupDir, 'codex-hooks.json')
+  const backup = dryRun ? null : backupFile(codexHooksPath, backupDir, 'codex-hooks.json')
   if (!dryRun) {
     writeJsonAtomic(codexHooksPath, next)
   }
@@ -111,7 +245,7 @@ export function installGeminiHookConfig(geminiHooksPath, options = {}) {
     return { changed: false, path: geminiHooksPath, command, backup: null }
   }
   const next = { ...doc, [GEMINI_HOOK_KEY]: expected }
-  const backup = dryRun ? null : backupOnce(geminiHooksPath, backupDir, 'gemini-hooks.json')
+  const backup = dryRun ? null : backupFile(geminiHooksPath, backupDir, 'gemini-hooks.json')
   if (!dryRun) {
     writeJsonAtomic(geminiHooksPath, next)
   }
@@ -164,7 +298,7 @@ export function probeCodexHookTrust(cwd = process.cwd(), pluginRoot = PLUGIN_ROO
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'orca-orchestration-toggle-install', version: '0.1.0' } }
+      params: { clientInfo: { name: 'orca-orchestration-toggle-install', version: '0.2.0' } }
     })
   })
 }
@@ -178,7 +312,7 @@ export function approveCodexTrustEntry(codexConfigPath, info, backupDir = join(D
   if (existing.includes(info.key) && existing.includes(info.currentHash)) {
     return { changed: false, path: codexConfigPath, backup: null }
   }
-  const backup = backupOnce(codexConfigPath, backupDir, 'codex-config.toml')
+  const backup = backupFile(codexConfigPath, backupDir, 'codex-config.toml')
   const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n\n' : existing.length > 0 ? '\n' : ''
   writeFileSync(codexConfigPath, `${existing}${separator}${formatCodexTrustBlock(info)}`, 'utf8')
   return { changed: true, path: codexConfigPath, backup }
@@ -199,7 +333,7 @@ function parseArgs(argv) {
     else if (token === '--state-path' && argv[i + 1]) args.statePath = resolve(argv[++i])
     else if (token === '--codex-hooks' && argv[i + 1]) args.codexHooksPath = resolve(argv[++i])
     else if (token === '--gemini-hooks' && argv[i + 1]) args.geminiHooksPath = resolve(argv[++i])
-    else throw new Error(`Argumento desconhecido: ${token}`)
+    else throw new Error(`Unknown argument: ${token}`)
   }
   return args
 }
@@ -208,7 +342,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (process.platform === 'win32' && hasSpacesInPath(PLUGIN_ROOT)) {
     console.warn(
-      `AVISO: o caminho do plugin contém espaços (${PLUGIN_ROOT}). No Windows, prefira um caminho sem espaços para compatibilidade total com cmd /c nos hooks do Antigravity.`
+      `WARNING: plugin path contains spaces (${PLUGIN_ROOT}). On Windows, prefer a path without spaces for Antigravity cmd /c compatibility.`
     )
   }
   const backupDir = join(dirname(args.statePath), 'backups')
@@ -239,17 +373,15 @@ async function main() {
       )
       if (info.trustStatus !== 'trusted') {
         console.log(
-          '\nAprovação manual necessária (Opção A): aprove o hook no Codex ou adicione explicitamente ao ~/.codex/config.toml:\n' +
+          '\nManual approval required: approve this hook in Codex or append to ~/.codex/config.toml:\n' +
             formatCodexTrustBlock(info)
         )
       }
     } else {
-      console.log('\nNão foi possível consultar hooks/list no Codex automaticamente.')
+      console.log('\nCould not query Codex hooks/list automatically.')
     }
   }
-  console.log(
-    `\nPara carregar no Orca oficial (com o app aberto):\n  orca plugin system on\n  orca plugin install "${PLUGIN_ROOT}"\n  # ou use o instalador guiado: node scripts/setup.mjs`
-  )
+  console.log('\nNext step: run `node scripts/setup.mjs` (or `orca plugin install "<folder>"`).')
 }
 
 function isMainModule() {

@@ -1,39 +1,22 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { stdin, stdout } from 'node:process'
 import { ensureStateFile, resolveStatePath } from '../lib/state-store.mjs'
 import {
   PLUGIN_ROOT,
   approveCodexTrustEntry,
+  checkOfficialOrchestrationSkills,
+  detectStaleCodexProcesses,
   formatCodexTrustBlock,
   hasSpacesInPath,
   installCodexHookConfig,
   installGeminiHookConfig,
-  probeCodexHookTrust
+  probeCodexHookTrust,
+  resolveOrcaBinary
 } from './install.mjs'
-
-function resolveOrcaBinary() {
-  const candidates =
-    process.platform === 'win32'
-      ? [
-          'orca.exe',
-          'orca',
-          join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
-        ]
-      : ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca']
-  for (const candidate of candidates) {
-    if (candidate.includes('/') || candidate.includes('\\')) {
-      if (existsSync(candidate)) return candidate
-      continue
-    }
-    const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' })
-    if (!probe.error && probe.status === 0) return candidate
-  }
-  return null
-}
 
 function parseFlags(argv) {
   const flags = {
@@ -48,17 +31,17 @@ function parseFlags(argv) {
     else if (arg === '--skip-tests') flags.skipTests = true
     else if (arg === '--dev') flags.devMode = true
     else if (arg === '--help' || arg === '-h') {
-      console.log(`Uso: node scripts/setup.mjs [opções]
+      console.log(`Usage: node scripts/setup.mjs [options]
 
-Opções:
-  --approve-codex-hook    Grava o trusted_hash do hook em ~/.codex/config.toml (com backup) sem perguntar
-  --approve-orca-plugin   Aprova e instala o plugin no Orca com o fingerprint exibido sem perguntar
-  --dev                   Carrega como pasta de desenvolvimento (orca plugin dev load) em vez de cópia fixa
-  --skip-tests            Pula os testes unitários iniciais
+Options:
+  --approve-codex-hook    Append Codex trusted_hash to ~/.codex/config.toml (with backup) without prompting
+  --approve-orca-plugin   Approve and install the Orca plugin with the printed fingerprint without prompting
+  --dev                   Load as a development folder (orca plugin dev load) instead of a fixed copy
+  --skip-tests            Skip initial unit tests
 `)
       process.exit(0)
     } else {
-      throw new Error(`Argumento desconhecido: ${arg}`)
+      throw new Error(`Unknown argument: ${arg}`)
     }
   }
   return flags
@@ -71,94 +54,88 @@ async function askYesNo(prompt) {
   const rl = createInterface({ input: stdin, output: stdout })
   try {
     const answer = (await rl.question(prompt)).trim().toLowerCase()
-    return answer === 's' || answer === 'sim' || answer === 'y' || answer === 'yes'
+    return answer === 'y' || answer === 'yes' || answer === 's' || answer === 'sim'
   } finally {
     rl.close()
   }
 }
 
-function detectRunningCodexProcesses() {
-  if (process.platform !== 'win32') {
-    return []
-  }
-  const res = spawnSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-Command',
-      "Get-Process -Name 'codex' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"
-    ],
-    { encoding: 'utf8' }
-  )
-  return (res.stdout ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-}
-
 async function main() {
   const flags = parseFlags(process.argv.slice(2))
-  console.log(`=== Orca Orchestration Toggle Setup ===\nPasta: ${PLUGIN_ROOT}`)
+  console.log(`=== Orca Orchestration Toggle Setup ===\nFolder: ${PLUGIN_ROOT}`)
 
   if (process.platform === 'win32' && hasSpacesInPath(PLUGIN_ROOT)) {
     console.warn(
-      `\nAVISO: este caminho contém espaços (${PLUGIN_ROOT}).\n` +
-        'Para os hooks do Antigravity funcionarem corretamente no Windows (cmd /c), clone/mova a pasta para um caminho sem espaços (ex.: C:\\tools\\orca-orchestration-toggle).'
+      `\nWARNING: path contains spaces (${PLUGIN_ROOT}).\n` +
+        'For reliable Antigravity cmd /c hook execution on Windows, clone into a path without spaces (e.g. C:\\tools\\orca-orchestration-toggle).'
     )
   }
 
   if (!flags.skipTests) {
-    console.log('\n[1/4] Rodando testes unitários...')
+    console.log('\n[1/4] Running unit tests...')
     const testResult = spawnSync(process.execPath, ['--test', join(PLUGIN_ROOT, 'test', 'plugin.test.mjs')], {
       stdio: 'inherit'
     })
     if (testResult.status !== 0) {
-      throw new Error('Testes unitários falharam; instalação interrompida.')
+      throw new Error('Unit tests failed; aborting setup.')
     }
   }
 
-  console.log('\n[2/4] Configurando estado e hooks (Codex + Antigravity)...')
+  console.log('\n[2/4] Configuring state and provider hooks (Codex + Antigravity)...')
   const statePath = resolveStatePath()
   const backupDir = join(dirname(statePath), 'backups')
   ensureStateFile(statePath)
-  const codexHooks = installCodexHookConfig(join(homedir(), '.codex', 'hooks.json'), { backupDir })
+  const codexHooksPath = join(homedir(), '.codex', 'hooks.json')
+  const codexConfigPath = join(homedir(), '.codex', 'config.toml')
+  const codexHooks = installCodexHookConfig(codexHooksPath, { backupDir })
   const geminiHooks = installGeminiHookConfig(join(homedir(), '.gemini', 'config', 'hooks.json'), { backupDir })
+  const skills = checkOfficialOrchestrationSkills()
   console.log(`- state.json: ${statePath}`)
-  console.log(`- Codex hooks.json: ${codexHooks.changed ? 'atualizado (backup salvo)' : 'já configurado'}`)
-  console.log(`- Antigravity hooks.json: ${geminiHooks.changed ? 'atualizado (backup salvo)' : 'já configurado'}`)
+  console.log(`- Codex hooks.json: ${codexHooks.changed ? 'updated (backup saved)' : 'already configured'}`)
+  console.log(`- Antigravity hooks.json: ${geminiHooks.changed ? 'updated (backup saved)' : 'already configured'}`)
+  if (!skills.codex) {
+    console.warn('WARNING: official orchestration skill not found for Codex (~/.agents/skills/orchestration or ~/.codex/skills/orchestration). Install it in Orca Settings -> Orchestration.')
+  }
+  if (!skills.antigravity) {
+    console.warn('WARNING: official orchestration skill not found for Antigravity (~/.gemini/config/skills/orchestration). Install it in Orca Settings -> Orchestration.')
+  }
 
-  console.log('\n[3/4] Verificando aprovação (trust) do hook no Codex...')
+  console.log('\n[3/4] Checking Codex hook trust...')
   const trustInfo = await probeCodexHookTrust(process.cwd(), PLUGIN_ROOT)
   if (!trustInfo) {
-    console.log('Codex CLI não encontrado ou indisponível; pule se você só usa Antigravity.')
+    console.log('Codex CLI unavailable; skip if you only use Antigravity.')
   } else if (trustInfo.trustStatus === 'trusted') {
-    console.log('Hook do Codex já está aprovado (trusted).')
+    console.log('Codex hook is already trusted.')
   } else {
-    console.log('\nO Codex exige aprovação explícita do hook em ~/.codex/config.toml:')
+    console.log('\nCodex requires explicit approval in ~/.codex/config.toml:')
     console.log(formatCodexTrustBlock(trustInfo))
     const ok =
       flags.approveCodexHook ||
-      (await askYesNo('Gravar este bloco de aprovação em ~/.codex/config.toml (com backup)? [s/N] '))
+      (await askYesNo('Append this trust entry to ~/.codex/config.toml (with backup)? [y/N] '))
     if (ok) {
-      const res = approveCodexTrustEntry(join(homedir(), '.codex', 'config.toml'), trustInfo, backupDir)
-      console.log(res.changed ? `Aprovado! Backup: ${res.backup}` : 'Já estava aprovado.')
+      const res = approveCodexTrustEntry(codexConfigPath, trustInfo, backupDir)
+      console.log(res.changed ? `Approved! Backup: ${res.backup}` : 'Already approved.')
     } else {
-      console.log('Não modificado (Opção A). Quando quiser, adicione o bloco acima ao ~/.codex/config.toml.')
+      console.log('Skipped. Add the block above to ~/.codex/config.toml manually when ready.')
     }
   }
 
-  const runningCodex = detectRunningCodexProcesses()
-  if (runningCodex.length > 0 && codexHooks.changed) {
+  const refMtimeMs = Math.max(
+    existsSync(codexHooksPath) ? statSync(codexHooksPath).mtimeMs : 0,
+    existsSync(codexConfigPath) ? statSync(codexConfigPath).mtimeMs : 0
+  )
+  const staleCodex = detectStaleCodexProcesses(refMtimeMs)
+  if (staleCodex.length > 0) {
     console.log(
-      `\nAviso: processo(s) codex.exe já estavam rodando (PID: ${runningCodex.join(', ')}).\n` +
-        'O Codex só carrega hooks novos em processos novos. Encerre o PID antigo quando não houver turno ativo (ou reinicie o app).'
+      `\nNOTE: existing codex process(es) started before hooks/config changed (PID: ${staleCodex.map((p) => p.pid).join(', ')}).\n` +
+        'Codex only loads updated hooks in new app-server processes. Stop the old process once idle (or restart Orca).'
     )
   }
 
-  console.log('\n[4/4] Instalando plugin no Orca oficial...')
+  console.log('\n[4/4] Installing plugin into official Orca...')
   const orcaBin = resolveOrcaBinary()
   if (!orcaBin) {
-    console.log('CLI do Orca não encontrado. Instale o Orca oficial (>= 1.4.300) e rode este setup novamente.')
+    console.log('Orca CLI not found. Install official Orca (>= 1.4.300) and re-run setup.')
     return
   }
 
@@ -171,7 +148,7 @@ async function main() {
   }
   if (!orcaReady) {
     console.log(
-      `O Orca não está aberto agora. Abra o Orca e rode:\n  "${orcaBin}" plugin system on\n  "${orcaBin}" plugin install "${PLUGIN_ROOT}"`
+      `Orca is not running right now. Open Orca and run:\n  "${orcaBin}" plugin system on\n  "${orcaBin}" plugin install "${PLUGIN_ROOT}"`
     )
     return
   }
@@ -183,29 +160,30 @@ async function main() {
   const firstAttempt = spawnSync(orcaBin, installArgs, { encoding: 'utf8' })
   const combined = `${firstAttempt.stdout ?? ''}\n${firstAttempt.stderr ?? ''}`.trim()
   if (firstAttempt.status === 0) {
-    console.log(combined || 'Plugin instalado e ativo!')
+    console.log(combined || 'Plugin installed and running!')
     return
   }
   console.log(combined)
   const fpMatch = /Fingerprint:\s*(ap1-[A-Za-z0-9]+)/.exec(combined)
   if (!fpMatch) {
-    throw new Error('Falha ao instalar o plugin no Orca (fingerprint não encontrado).')
+    throw new Error('Failed to install plugin in Orca (approval fingerprint not found).')
   }
   const fingerprint = fpMatch[1]
   const approve =
     flags.approveOrcaPlugin ||
-    (await askYesNo(`\nAprovar e ativar o plugin no Orca (${fingerprint})? [s/N] `))
+    (await askYesNo(`\nApprove and activate plugin in Orca (${fingerprint})? [y/N] `))
   if (!approve) {
     console.log(
-      `Cancelado. Para aprovar manualmente depois:\n  "${orcaBin}" ${installArgs.join(' ')} --approve ${fingerprint}`
+      `Cancelled. To approve later:\n  "${orcaBin}" ${installArgs.join(' ')} --approve ${fingerprint}`
     )
     return
   }
   const finalAttempt = spawnSync(orcaBin, [...installArgs, '--approve', fingerprint], { stdio: 'inherit' })
   if (finalAttempt.status !== 0) {
-    throw new Error('Falha ao aprovar/instalar o plugin no Orca.')
+    throw new Error('Failed to approve/install plugin in Orca.')
   }
-  console.log('\nTudo pronto! O botão "Orchestration: OFF" já está na barra de status do Orca.')
+  console.log('\nDone! The "Orchestration: OFF" button is now live in Orca\'s status bar.')
+  console.log('Tip: run `node scripts/doctor.mjs` anytime to verify health.')
 }
 
 main().catch((error) => {

@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import {
+  clearWorkerSessions,
+  countWorkerSessions,
   ensureStateFile,
+  hashSessionId,
+  isWorkerSession,
+  migrateLegacyWorkerSessions,
   readStateStrict,
   toggleEnabled,
   writeStateAtomic
@@ -17,8 +22,10 @@ import { evaluateHook } from '../scripts/hook.mjs'
 import {
   GEMINI_HOOK_KEY,
   buildHookCommand,
+  checkOfficialOrchestrationSkills,
   installCodexHookConfig,
-  installGeminiHookConfig
+  installGeminiHookConfig,
+  rotateBackups
 } from '../scripts/install.mjs'
 import {
   uninstallCodexHookConfig,
@@ -74,7 +81,7 @@ describe('orchestration toggle plugin', () => {
       ''
     )
 
-    writeStateAtomic({ enabled: true, workerSessions: [], activeOrchestrationSessions: [] }, statePath)
+    writeStateAtomic({ enabled: true }, statePath)
     assert.equal(evaluateHook('codex', JSON.stringify({ prompt: 'missing session_id' }), { statePath }), '')
     assert.equal(evaluateHook('antigravity', '{bad', { statePath }), '{}')
   })
@@ -130,12 +137,12 @@ describe('orchestration toggle plugin', () => {
     assert.equal(shouldInvokeOrchestration('use $ORCHESTRATION for this'), false)
   })
 
-  it('blocks recursive activation on worker preambles, brief pointers, nested subagents, and reused worker sessions', () => {
+  it('stores hashed worker markers separately from enabled state so concurrent toggles cannot race', () => {
     const statePath = join(dir, 'state.json')
-    writeStateAtomic({ enabled: true, workerSessions: [], activeOrchestrationSessions: [] }, statePath)
+    writeStateAtomic({ enabled: true }, statePath)
 
     const preamble =
-      'Please carry out this task from my Orca coordinator by following the brief I pasted below.\n<pasted_content id="1">\nYou are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour task ID is: t_1\n=== TASK ===\nDo X\n</pasted_content>'
+      'Please carry out this task from my Orca coordinator by following the brief I pasted below.\n<pasted_content id="1">\nYou are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour task ID is: t_1\n=== TASK ===\nSECRET_TASK_TEXT\n</pasted_content>'
     const briefPointer =
       'You are a worker started by Orca, the multi-agent IDE you are running in. Get your task from Orca by running `orca orchestration brief --dispatch ctx_abc123`, then follow it.'
 
@@ -143,16 +150,24 @@ describe('orchestration toggle plugin', () => {
     assert.equal(isOrcaDispatchedWorkerPrompt(briefPointer), true)
     assert.equal(isOrcaDispatchedWorkerPrompt('Fix my app'), false)
 
-    // First worker prompt suppresses and records ONLY the session ID (never prompt text).
+    // Worker prompt writes a hashed marker without touching state.json.
+    const beforeStateRaw = readFileSync(statePath, 'utf8')
     assert.equal(
       evaluateHook('codex', JSON.stringify({ session_id: 'worker-1', prompt: preamble }), { statePath }),
       ''
     )
-    const afterWorker = readStateStrict(statePath)
-    assert.deepEqual(afterWorker.workerSessions, ['worker-1'])
-    assert.equal(JSON.stringify(afterWorker).includes('Do X'), false)
+    assert.equal(readFileSync(statePath, 'utf8'), beforeStateRaw)
+    assert.equal(isWorkerSession('worker-1', statePath), true)
+    assert.equal(countWorkerSessions(statePath), 1)
+    assert.equal(
+      readdirSync(join(dir, 'worker-sessions')).includes(hashSessionId('worker-1')),
+      true
+    )
+    assert.equal(readdirSync(join(dir, 'worker-sessions')).includes('worker-1'), false)
 
-    // Subsequent turn in the same worker session stays suppressed.
+    // Follow-up turn stays blocked even after toggle changes.
+    toggleEnabled(statePath)
+    toggleEnabled(statePath)
     assert.equal(
       evaluateHook('codex', JSON.stringify({ session_id: 'worker-1', prompt: 'Follow-up message' }), {
         statePath
@@ -192,6 +207,33 @@ describe('orchestration toggle plugin', () => {
       ),
       '{}'
     )
+
+    // Escape hatch for false positives.
+    assert.equal(clearWorkerSessions(statePath), 2)
+    assert.equal(countWorkerSessions(statePath), 0)
+    assert.equal(isWorkerSession('worker-1', statePath), false)
+  })
+
+  it('migrates legacy workerSessions arrays from v0.1.0 state.json while preserving enabled state', () => {
+    const statePath = join(dir, 'state.json')
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        updatedAt: '2026-12-30T00:00:00.000Z',
+        workerSessions: ['legacy-worker-id'],
+        activeOrchestrationSessions: ['unused-id']
+      })
+    )
+    assert.equal(migrateLegacyWorkerSessions(statePath), 1)
+    assert.equal(isWorkerSession('legacy-worker-id', statePath), true)
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(statePath, 'utf8'))).sort(), [
+      'enabled',
+      'updatedAt',
+      'version'
+    ])
+    assert.equal(readStateStrict(statePath)?.enabled, true)
   })
 
   it('installs and uninstalls idempotently while preserving existing hooks', () => {
@@ -239,7 +281,7 @@ describe('orchestration toggle plugin', () => {
     assert.deepEqual(Object.keys(restoredGemini), ['orca-status'])
   })
 
-  it('matches cloned repo folder names with or without -plugin suffix', () => {
+  it('matches cloned repo folder names, quotes POSIX spaces, and rejects Windows shell metacharacters', () => {
     const codexPath = join(dir, 'alt-codex-hooks.json')
     const geminiPath = join(dir, 'alt-gemini-hooks.json')
     const backupDir = join(dir, 'backups')
@@ -250,43 +292,40 @@ describe('orchestration toggle plugin', () => {
     assert.equal(installGeminiHookConfig(geminiPath, { backupDir, pluginRoot: altRoot }).changed, true)
     assert.equal(uninstallCodexHookConfig(codexPath, { backupDir }).changed, true)
     assert.equal(uninstallGeminiHookConfig(geminiPath, { backupDir }).changed, true)
+
+    assert.throws(() =>
+      buildHookCommand('antigravity', 'C:/tmp/bad&path/orca-orchestration-toggle', { platform: 'win32' })
+    )
+    assert.throws(() =>
+      buildHookCommand('codex', 'C:/tmp/bad(path)/orca-orchestration-toggle', { platform: 'win32' })
+    )
+    const posixCmd = buildHookCommand('codex', '/Users/test user/orca-orchestration-toggle', {
+      platform: 'darwin',
+      nodeExecPath: '/opt/homebrew/bin/node'
+    })
+    assert.equal(posixCmd, "/opt/homebrew/bin/node '/Users/test user/orca-orchestration-toggle/scripts/hook.mjs' codex")
+    const winFallback = buildHookCommand('antigravity', 'C:/tools/orca-orchestration-toggle', {
+      platform: 'win32',
+      nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe'
+    })
+    assert.equal(winFallback, 'node C:/tools/orca-orchestration-toggle/scripts/hook.mjs antigravity')
   })
 
-  it('rejects shell metacharacters in hook paths', () => {
-    assert.throws(() => buildHookCommand('antigravity', 'C:/tmp/bad&path/orca-orchestration-toggle'))
-    assert.throws(() => buildHookCommand('codex', 'C:/tmp/bad(path)/orca-orchestration-toggle'))
-  })
+  it('rotates backups and detects official orchestration skill paths', () => {
+    const backupDir = join(dir, 'rotate')
+    mkdirSync(backupDir, { recursive: true })
+    for (let i = 0; i < 8; i += 1) {
+      writeFileSync(join(backupDir, `codex-hooks.json.2026-01-0${i + 1}.bak`), `v${i}`)
+    }
+    rotateBackups(backupDir, 'codex-hooks.json', 5)
+    assert.equal(readdirSync(backupDir).length, 5)
 
-  it('supports optional one-shot ON-to-OFF transition note when enabled', () => {
-    const statePath = join(dir, 'state.json')
-    writeStateAtomic({ enabled: true, workerSessions: [], activeOrchestrationSessions: [] }, statePath)
-
-    const onOut = JSON.parse(
-      evaluateHook(
-        'antigravity',
-        JSON.stringify({ conversationId: 'c-trans', invocationNum: 0, lastUserInput: 'Start' }),
-        { statePath, emitOffTransition: true }
-      )
-    )
-    assert.match(onOut.injectSteps[0].systemMessage.systemMessage, /ON/)
-    assert.deepEqual(readStateStrict(statePath).activeOrchestrationSessions, ['c-trans'])
-
-    toggleEnabled(statePath)
-    const firstOff = JSON.parse(
-      evaluateHook(
-        'antigravity',
-        JSON.stringify({ conversationId: 'c-trans', invocationNum: 0, lastUserInput: 'Next' }),
-        { statePath, emitOffTransition: true }
-      )
-    )
-    assert.match(firstOff.injectSteps[0].systemMessage.systemMessage, /now OFF/)
-    assert.deepEqual(readStateStrict(statePath).activeOrchestrationSessions, [])
-
-    const secondOff = evaluateHook(
-      'antigravity',
-      JSON.stringify({ conversationId: 'c-trans', invocationNum: 0, lastUserInput: 'Third' }),
-      { statePath, emitOffTransition: true }
-    )
-    assert.equal(secondOff, '{}')
+    const fakeHome = join(dir, 'home')
+    const codexSkill = join(fakeHome, '.agents', 'skills', 'orchestration', 'SKILL.md')
+    mkdirSync(join(fakeHome, '.agents', 'skills', 'orchestration'), { recursive: true })
+    writeFileSync(codexSkill, '---\nname: orchestration\n---')
+    const check = checkOfficialOrchestrationSkills(fakeHome)
+    assert.equal(check.codex, true)
+    assert.equal(check.antigravity, false)
   })
 })

@@ -2,14 +2,12 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
-  appendSessionId,
+  isWorkerSession,
+  markWorkerSession,
   readStateStrict,
-  removeSessionId,
-  resolveStatePath,
-  writeStateAtomic
+  resolveStatePath
 } from '../lib/state-store.mjs'
 import {
-  ORCHESTRATION_OFF_TRANSITION_NOTE,
   formatHookOutput,
   isOrcaDispatchedWorkerPrompt,
   orchestrationInstruction,
@@ -35,7 +33,7 @@ function extractContext(provider, payload) {
     if (payload.hookEventName && payload.hookEventName !== 'PreInvocation') {
       return { skip: true }
     }
-    // PreInvocation fires before every model call; only evaluate at the start of a user turn.
+    // PreInvocation fires before every model call; evaluate only at the start of a user turn.
     if (payload.invocationNum !== 0) {
       return { skip: true }
     }
@@ -63,7 +61,6 @@ export function evaluateHook(provider, rawStdin, options = {}) {
   if (provider !== 'codex' && provider !== 'antigravity') {
     return ''
   }
-  const emitOffTransition = options.emitOffTransition === true
   const statePath = options.statePath ?? resolveStatePath()
   try {
     const state = readStateStrict(statePath)
@@ -72,59 +69,18 @@ export function evaluateHook(provider, rawStdin, options = {}) {
     }
     const payload = JSON.parse(rawStdin)
     const ctx = extractContext(provider, payload)
-    if (!ctx || ctx.skip) {
+    if (!ctx || ctx.skip || ctx.isNestedSubagent) {
       return formatHookOutput(provider, null)
     }
-    if (ctx.isNestedSubagent) {
-      return formatHookOutput(provider, null)
-    }
-    if (state.workerSessions.includes(ctx.sessionId)) {
+    if (isWorkerSession(ctx.sessionId, statePath)) {
       return formatHookOutput(provider, null)
     }
     if (isOrcaDispatchedWorkerPrompt(ctx.prompt)) {
-      writeStateAtomic(
-        {
-          ...state,
-          workerSessions: appendSessionId(state.workerSessions, ctx.sessionId),
-          activeOrchestrationSessions: removeSessionId(
-            state.activeOrchestrationSessions,
-            ctx.sessionId
-          )
-        },
-        statePath
-      )
+      markWorkerSession(ctx.sessionId, statePath)
       return formatHookOutput(provider, null)
     }
-    if (!state.enabled) {
-      if (emitOffTransition && state.activeOrchestrationSessions.includes(ctx.sessionId)) {
-        writeStateAtomic(
-          {
-            ...state,
-            activeOrchestrationSessions: removeSessionId(
-              state.activeOrchestrationSessions,
-              ctx.sessionId
-            )
-          },
-          statePath
-        )
-        return formatHookOutput(provider, ORCHESTRATION_OFF_TRANSITION_NOTE)
-      }
+    if (!state.enabled || !shouldInvokeOrchestration(ctx.prompt)) {
       return formatHookOutput(provider, null)
-    }
-    if (!shouldInvokeOrchestration(ctx.prompt)) {
-      return formatHookOutput(provider, null)
-    }
-    if (emitOffTransition && !state.activeOrchestrationSessions.includes(ctx.sessionId)) {
-      writeStateAtomic(
-        {
-          ...state,
-          activeOrchestrationSessions: appendSessionId(
-            state.activeOrchestrationSessions,
-            ctx.sessionId
-          )
-        },
-        statePath
-      )
     }
     return formatHookOutput(provider, orchestrationInstruction(provider))
   } catch {
