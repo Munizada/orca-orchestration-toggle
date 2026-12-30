@@ -9,10 +9,18 @@ import {
   VALID_PROVIDERS,
   ensureStateFile,
   normalizeProviders,
+  readRemoteBindings,
   readRuntimeActive,
+  removeRemoteBinding,
   resolveStatePath,
+  saveRemoteBinding,
   setProviders
 } from '../lib/state-store.mjs'
+import {
+  executeRemoteStateCommand,
+  isCompatibleVersion,
+  listSavedEnvironments
+} from '../lib/remote-control.mjs'
 import {
   PLUGIN_ROOT,
   approveCodexTrustEntry,
@@ -36,7 +44,11 @@ function parseFlags(argv) {
     checkOnly: false,
     skipTests: false,
     devMode: false,
-    providers: null
+    providers: null,
+    bindRemote: null,
+    unbindRemote: null,
+    remoteHostKey: 'unconfirmed',
+    remoteLabel: null
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -46,6 +58,10 @@ function parseFlags(argv) {
     else if (arg === '--check-only') flags.checkOnly = true
     else if (arg === '--skip-tests') flags.skipTests = true
     else if (arg === '--dev') flags.devMode = true
+    else if (arg === '--bind-remote' && argv[i + 1]) flags.bindRemote = argv[++i]
+    else if (arg === '--unbind-remote' && argv[i + 1]) flags.unbindRemote = argv[++i]
+    else if (arg === '--remote-host-key' && argv[i + 1]) flags.remoteHostKey = argv[++i]
+    else if (arg === '--remote-label' && argv[i + 1]) flags.remoteLabel = argv[++i]
     else if (arg === '--providers' && argv[i + 1]) {
       const parsed = normalizeProviders(argv[++i].split(','))
       if (!parsed) {
@@ -62,13 +78,17 @@ function parseFlags(argv) {
       console.log(`Usage: node scripts/setup.mjs [options]
 
 Options:
-  --check-only            Inspect prerequisites, agents, and skills without changing anything
-  --providers <list>      Select providers: codex, antigravity, or codex,antigravity
-  --install-skills        Install missing official orchestration skills via Orca CLI without prompting
-  --approve-codex-hook    Append Codex trusted_hash to ~/.codex/config.toml (with backup) without prompting
-  --approve-orca-plugin   Approve and install the Orca plugin with the printed fingerprint without prompting
-  --dev                   Load as a development folder (orca plugin dev load) instead of a fixed copy
-  --skip-tests            Skip initial unit tests
+  --check-only              Inspect prerequisites, agents, and skills without changing anything
+  --providers <list>        Select providers: codex, antigravity, or codex,antigravity
+  --install-skills          Install missing official orchestration skills via Orca CLI without prompting
+  --approve-codex-hook      Append Codex trusted_hash to ~/.codex/config.toml (with backup) without prompting
+  --approve-orca-plugin     Approve and install the Orca plugin with the printed fingerprint without prompting
+  --bind-remote <env>       Explicitly bind a saved paired Orca environment to control it from this button
+  --remote-host-key <key>   Host key for binding (e.g. runtime:... or "unconfirmed" for paired clients)
+  --remote-label <label>    Short label shown on the status bar button for the bound server
+  --unbind-remote <key>     Remove an existing remote binding
+  --dev                     Load as a development folder (orca plugin dev load) instead of a fixed copy
+  --skip-tests              Skip initial unit tests
 `)
       process.exit(0)
     } else {
@@ -96,12 +116,18 @@ async function askYesNo(prompt) {
 }
 
 function formatProviderSummary(name, info) {
-  const runtime = info.available
-    ? `${info.source === 'managed' ? 'found outside PATH' : 'on PATH'} (${info.binaryPath})`
-    : info.configDirExists
-      ? 'config dir only (CLI binary not found)'
-      : 'not found'
-  return `  - ${name}: ${runtime} | orchestration skill: ${info.skillInstalled ? 'installed' : 'MISSING'}`
+  let runtime = 'not found'
+  if (info.source === 'path') {
+    runtime = `on PATH (${info.binaryPath})`
+  } else if (info.source === 'managed') {
+    runtime = `found outside PATH (${info.binaryPath})`
+  } else if (info.source === 'orca_runtime') {
+    runtime = 'detected via Orca (no duplicate install needed)'
+  } else if (info.source === 'config_only') {
+    runtime = 'config dir only (CLI binary not detected)'
+  }
+  const hookNote = info.orcaManagedHook ? ` | orca hook: ${info.orcaManagedHook.state}` : ''
+  return `  - ${name}: ${runtime} | orchestration skill: ${info.skillInstalled ? 'installed' : 'MISSING'}${hookNote}`
 }
 
 async function chooseProviders(envInfo, requested) {
@@ -133,8 +159,75 @@ async function chooseProviders(envInfo, requested) {
   return fallback
 }
 
+async function handleRemoteBinding(flags, envInfo, statePath) {
+  if (flags.unbindRemote) {
+    const removed = removeRemoteBinding(flags.unbindRemote, statePath)
+    console.log(removed ? `Removed remote binding: ${flags.unbindRemote}` : `No binding found for: ${flags.unbindRemote}`)
+    return true
+  }
+  if (!flags.bindRemote) {
+    return false
+  }
+  if (!envInfo.orca.cliPath) {
+    throw new Error('Orca CLI not found; cannot bind a remote environment.')
+  }
+  const saved = listSavedEnvironments(envInfo.orca.cliPath)
+  const exists = saved.some(
+    (entry) => entry?.name === flags.bindRemote || entry?.id === flags.bindRemote
+  )
+  if (saved.length > 0 && !exists) {
+    throw new Error(
+      `Environment "${flags.bindRemote}" not found in \`orca environment list\`. Available: ${saved.map((e) => e.name || e.id).join(', ')}`
+    )
+  }
+  console.log(`Checking remote server identity for "${flags.bindRemote}" via existing Orca connection...`)
+  const status = await executeRemoteStateCommand({
+    orcaBin: envInfo.orca.cliPath,
+    environment: flags.bindRemote,
+    action: 'status'
+  })
+  if (!status.ok) {
+    throw new Error(
+      `Could not verify remote server "${flags.bindRemote}" (${status.error || 'unknown_error'}). Make sure the server is online with v1.2.0+ installed.`
+    )
+  }
+  if (!isCompatibleVersion(PLUGIN_VERSION, status.version)) {
+    throw new Error(
+      `Remote server version ${status.version} is incompatible with local plugin v${PLUGIN_VERSION}.`
+    )
+  }
+  const label = flags.remoteLabel || status.hostName || flags.bindRemote
+  console.log(`Remote server confirmed:`)
+  console.log(`  - Environment: ${flags.bindRemote}`)
+  console.log(`  - Host key: ${flags.remoteHostKey}`)
+  console.log(`  - Host name: ${status.hostName}`)
+  console.log(`  - Host ID: ${status.hostId}`)
+  console.log(`  - Version: ${status.version}`)
+  console.log(`  - Current state: ${status.enabled ? 'ON' : 'OFF'}`)
+  if (stdin.isTTY) {
+    const ok = await askYesNo(`Save this explicit remote binding ("${label}")? [y/N] `)
+    if (!ok) {
+      console.log('Cancelled.')
+      return true
+    }
+  }
+  saveRemoteBinding(
+    flags.remoteHostKey,
+    {
+      environment: flags.bindRemote,
+      label,
+      expectedHostId: status.hostId,
+      expectedHostName: status.hostName
+    },
+    statePath
+  )
+  console.log(`Saved remote binding "${flags.remoteHostKey}" -> ${flags.bindRemote} (${status.hostId}).`)
+  return true
+}
+
 async function main() {
   const flags = parseFlags(process.argv.slice(2))
+  const statePath = resolveStatePath()
   console.log(`=== Orca Orchestration Toggle Setup (v${PLUGIN_VERSION}) ===\nFolder: ${PLUGIN_ROOT}`)
 
   if (process.platform === 'win32' && hasUnsafeHookPathChars(PLUGIN_ROOT)) {
@@ -151,11 +244,19 @@ async function main() {
   console.log('\n[0/4] Checking prerequisites and installed agents...')
   const envInfo = detectEnvironment()
   console.log(`  - Node.js: ${envInfo.node.current} | on PATH: ${envInfo.node.onPath ?? 'MISSING'}`)
-  console.log(`  - Orca CLI: ${envInfo.orca.cliPath ?? 'NOT FOUND'}`)
+  console.log(`  - Orca CLI: ${envInfo.orca.cliPath ?? 'NOT FOUND'}${envInfo.orca.agentDiscoveryAvailable ? ' (agent discovery active)' : ''}`)
   console.log(formatProviderSummary('codex', envInfo.providers.codex))
   console.log(formatProviderSummary('antigravity', envInfo.providers.antigravity))
+  const existingBindings = Object.keys(readRemoteBindings(statePath))
+  if (existingBindings.length > 0) {
+    console.log(`  - Remote bindings: ${existingBindings.join(', ')}`)
+  }
   if (!envInfo.node.onPath) {
     console.warn('WARNING: Node.js was not found on PATH. Hooks may fail when Orca spawns them.')
+  }
+
+  if (await handleRemoteBinding(flags, envInfo, statePath)) {
+    return
   }
 
   if (flags.checkOnly) {
@@ -181,7 +282,6 @@ async function main() {
   }
 
   console.log('\n[2/4] Configuring state, provider hooks, and checking official skills...')
-  const statePath = resolveStatePath()
   const backupDir = join(dirname(statePath), 'backups')
   ensureStateFile(statePath)
   setProviders(selectedProviders, statePath)
@@ -373,7 +473,7 @@ async function main() {
       console.log(`  - Pending: ${reason}`)
     }
   }
-  console.log('Note: when connecting from a client laptop to a remote Orca server, install this plugin on the server host (`orca plugin install --environment <name>`).')
+  console.log('Remote control: run `node scripts/setup.mjs --bind-remote <env-name>` on a client laptop to bind a paired server.')
   console.log('Tip: run `node scripts/doctor.mjs` anytime to verify health and version consistency.')
 }
 

@@ -137,6 +137,79 @@ export function checkNodeOnPath(platform = process.platform) {
   return !probe.error && probe.status === 0 ? (probe.stdout ?? '').trim() : null
 }
 
+export function detectOrcaAgents(orcaBin, options = {}) {
+  const { environment = null, worktree = null, runCli = null } = options
+  if (!orcaBin) {
+    return { installed: null, hooks: null }
+  }
+  const exec =
+    runCli ??
+    ((bin, args) => {
+      const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 8000 })
+      return {
+        status: res.status ?? 1,
+        stdout: (res.stdout ?? '').trim(),
+        stderr: (res.stderr ?? '').trim()
+      }
+    })
+  const scopeArgs = []
+  if (environment) {
+    scopeArgs.push('--environment', environment)
+  }
+  const installedArgs = ['agent', 'installed', ...scopeArgs]
+  if (worktree) {
+    installedArgs.push('--worktree', worktree)
+  }
+  installedArgs.push('--json')
+
+  let installed = null
+  const installedRes = exec(orcaBin, installedArgs)
+  if (installedRes.status === 0 && installedRes.stdout) {
+    try {
+      const parsed = JSON.parse(installedRes.stdout)
+      const list = parsed?.result?.agents
+      if (Array.isArray(list)) {
+        installed = list
+          .map((item) => ({
+            id: typeof item?.id === 'string' ? item.id.toLowerCase() : null,
+            name: typeof item?.name === 'string' ? item.name : null,
+            default: Boolean(item?.default)
+          }))
+          .filter((item) => item.id)
+      }
+    } catch {
+      installed = null
+    }
+  }
+
+  let hooks = null
+  const hooksRes = exec(orcaBin, ['agent', 'hooks', 'status', ...scopeArgs, '--json'])
+  if (hooksRes.status === 0 && hooksRes.stdout) {
+    try {
+      const parsed = JSON.parse(hooksRes.stdout)
+      const list = parsed?.result?.statuses
+      if (Array.isArray(list)) {
+        hooks = {}
+        for (const entry of list) {
+          if (typeof entry?.agent === 'string') {
+            hooks[entry.agent.toLowerCase()] = {
+              state: entry.state ?? 'unknown',
+              configPath: entry.configPath ?? null,
+              managedHooksPresent: Boolean(entry.managedHooksPresent),
+              skipReason: entry.skipReason ?? null,
+              detail: entry.detail ?? null
+            }
+          }
+        }
+      }
+    } catch {
+      hooks = null
+    }
+  }
+
+  return { installed, hooks }
+}
+
 export function detectEnvironment(options = {}) {
   const platform = options.platform ?? process.platform
   const home = options.home ?? homedir()
@@ -148,6 +221,19 @@ export function detectEnvironment(options = {}) {
   const orcaBin =
     options.orcaBin !== undefined ? options.orcaBin : resolveOrcaBinary(platform)
   const skills = checkOfficialOrchestrationSkills(home)
+  const orcaInfo =
+    options.orcaAgents !== undefined
+      ? options.orcaAgents
+      : orcaBin
+        ? detectOrcaAgents(orcaBin, {
+            environment: options.environment ?? null,
+            worktree: options.worktree ?? null,
+            runCli: options.runCli ?? null
+          })
+        : { installed: null, hooks: null }
+  const orcaInstalledSet = Array.isArray(orcaInfo?.installed)
+    ? new Set(orcaInfo.installed.map((entry) => entry.id))
+    : null
 
   const localAppData = env.LOCALAPPDATA ?? join(home, 'AppData', 'Local')
   const appData = env.APPDATA ?? join(home, 'AppData', 'Roaming')
@@ -171,6 +257,8 @@ export function detectEnvironment(options = {}) {
         ]
   const codexManaged = codexManagedCandidates.find((candidate) => fileExists(candidate)) ?? null
   const codexConfigDirExists = fileExists(join(home, '.codex'))
+  const codexOrcaInstalled = orcaInstalledSet ? orcaInstalledSet.has('codex') : null
+  const codexOrcaHook = orcaInfo?.hooks?.codex ?? null
 
   const agyNames = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy']
   const agyPath = pathFinder(agyNames)
@@ -189,6 +277,30 @@ export function detectEnvironment(options = {}) {
         ]
   const agyManaged = agyManagedCandidates.find((candidate) => fileExists(candidate)) ?? null
   const agyConfigDirExists = fileExists(join(home, '.gemini', 'config'))
+  const agyOrcaInstalled = orcaInstalledSet ? orcaInstalledSet.has('antigravity') : null
+  const agyOrcaHook = orcaInfo?.hooks?.antigravity ?? null
+
+  const buildProviderEntry = (binPath, managedPath, configDirExists, skillInstalled, orcaInstalled, orcaHook) => {
+    const available = Boolean(binPath || managedPath || orcaInstalled)
+    const source = binPath
+      ? 'path'
+      : managedPath
+        ? 'managed'
+        : orcaInstalled
+          ? 'orca_runtime'
+          : configDirExists
+            ? 'config_only'
+            : 'missing'
+    return {
+      available,
+      source,
+      binaryPath: binPath ?? managedPath ?? null,
+      configDirExists,
+      skillInstalled,
+      orcaReportedInstalled: orcaInstalled,
+      orcaManagedHook: orcaHook
+    }
+  }
 
   return {
     platform,
@@ -198,23 +310,26 @@ export function detectEnvironment(options = {}) {
       onPath: nodeOnPath
     },
     orca: {
-      cliPath: orcaBin
+      cliPath: orcaBin,
+      agentDiscoveryAvailable: Boolean(orcaInstalledSet)
     },
     providers: {
-      codex: {
-        available: Boolean(codexPath || codexManaged),
-        source: codexPath ? 'path' : codexManaged ? 'managed' : codexConfigDirExists ? 'config_only' : 'missing',
-        binaryPath: codexPath ?? codexManaged ?? null,
-        configDirExists: codexConfigDirExists,
-        skillInstalled: skills.codex
-      },
-      antigravity: {
-        available: Boolean(agyPath || agyManaged),
-        source: agyPath ? 'path' : agyManaged ? 'managed' : agyConfigDirExists ? 'config_only' : 'missing',
-        binaryPath: agyPath ?? agyManaged ?? null,
-        configDirExists: agyConfigDirExists,
-        skillInstalled: skills.antigravity
-      }
+      codex: buildProviderEntry(
+        codexPath,
+        codexManaged,
+        codexConfigDirExists,
+        skills.codex,
+        codexOrcaInstalled,
+        codexOrcaHook
+      ),
+      antigravity: buildProviderEntry(
+        agyPath,
+        agyManaged,
+        agyConfigDirExists,
+        skills.antigravity,
+        agyOrcaInstalled,
+        agyOrcaHook
+      )
     }
   }
 }

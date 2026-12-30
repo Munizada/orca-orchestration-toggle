@@ -7,6 +7,7 @@ import {
   VALID_PROVIDERS,
   clearWorkerSessions,
   countWorkerSessions,
+  readRemoteBindings,
   readRuntimeActive,
   readStateStrict,
   resolveStatePath
@@ -16,9 +17,11 @@ import {
   PLUGIN_ROOT,
   classifyInstallStatus,
   detectEnvironment,
+  detectOrcaAgents,
   detectStaleCodexProcesses,
   isOurHookCommand,
-  probeCodexHookTrust
+  probeCodexHookTrust,
+  resolveOrcaBinary
 } from './install.mjs'
 
 function readJsonSafe(filePath) {
@@ -33,18 +36,72 @@ function readJsonSafe(filePath) {
 }
 
 function parseArgs(argv) {
-  return {
-    json: argv.includes('--json'),
-    clearWorkers: argv.includes('--clear-workers')
+  const args = {
+    json: false,
+    clearWorkers: false,
+    environment: null
   }
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (token === '--json') args.json = true
+    else if (token === '--clear-workers') args.clearWorkers = true
+    else if (token === '--environment' && argv[i + 1]) args.environment = argv[++i]
+    else if (token.startsWith('--environment=')) args.environment = token.slice('--environment='.length)
+  }
+  return args
+}
+
+function formatProviderSource(info) {
+  if (info.source === 'path') return `path (${info.binaryPath})`
+  if (info.source === 'managed') return `managed (${info.binaryPath})`
+  if (info.source === 'orca_runtime') return 'orca_runtime (detected by Orca; no duplicate install needed)'
+  if (info.source === 'config_only') return 'config_only (CLI binary not detected)'
+  return 'missing'
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
+  if (args.environment) {
+    const orcaBin = resolveOrcaBinary()
+    const orcaInfo = detectOrcaAgents(orcaBin, { environment: args.environment })
+    const pluginRes = orcaBin
+      ? spawnSync(orcaBin, ['plugin', 'list', '--environment', args.environment], { encoding: 'utf8' })
+      : { status: 1, stdout: '' }
+    const pluginLine =
+      pluginRes.status === 0
+        ? (pluginRes.stdout ?? '')
+            .split(/\r?\n/)
+            .find((entry) => entry.includes('local.orchestration-toggle'))
+            ?.trim() ?? 'not_installed'
+        : 'unreachable'
+    const remoteReport = {
+      host: 'remote',
+      environment: args.environment,
+      orcaPluginStatus: pluginLine,
+      installedAgents: orcaInfo.installed,
+      hooksStatus: orcaInfo.hooks
+    }
+    if (args.json) {
+      console.log(JSON.stringify(remoteReport, null, 2))
+      return
+    }
+    console.log(`=== Orca Orchestration Toggle Doctor (remote: ${args.environment}) ===`)
+    console.log(`Orca plugin: ${remoteReport.orcaPluginStatus}`)
+    console.log(
+      `Orca-detected agents: ${Array.isArray(remoteReport.installedAgents) ? remoteReport.installedAgents.map((a) => a.id).join(', ') || 'none' : 'unavailable'}`
+    )
+    for (const agent of VALID_PROVIDERS) {
+      const h = remoteReport.hooksStatus?.[agent]
+      console.log(`${agent} orca hook: ${h ? `${h.state}${h.skipReason ? ` (${h.skipReason})` : ''}` : 'unknown'}`)
+    }
+    return
+  }
+
   const statePath = resolveStatePath()
   const clearedWorkers = args.clearWorkers ? clearWorkerSessions(statePath) : 0
   const envInfo = detectEnvironment()
   const state = readStateStrict(statePath)
+  const remoteBindings = readRemoteBindings(statePath)
 
   const codexHooksPath = join(homedir(), '.codex', 'hooks.json')
   const codexConfigPath = join(homedir(), '.codex', 'config.toml')
@@ -134,6 +191,7 @@ async function main() {
   })
 
   const report = {
+    host: 'local',
     pluginRoot: PLUGIN_ROOT,
     hookVersion: PLUGIN_VERSION,
     installStatus: summary.status,
@@ -144,9 +202,11 @@ async function main() {
     runtimeActive: runtime
       ? { ...runtime, status: runtimeStatus }
       : { status: runtimeStatus, expectedVersion: PLUGIN_VERSION },
+    remoteBindings,
     workerSessionMarkers: countWorkerSessions(statePath),
     ...(args.clearWorkers ? { clearedWorkers } : {}),
     nodeOnPath: envInfo.node.onPath,
+    orcaAgentDiscovery: envInfo.orca.agentDiscoveryAvailable,
     codex: {
       ...envInfo.providers.codex,
       hookInstalled: Boolean(codexHookInstalled),
@@ -162,7 +222,7 @@ async function main() {
     },
     orcaPluginStatus,
     notes: [
-      'Toggle is global and acts only on the Orca host running this plugin worker (SSH/WSL/remote workspaces are warned as local-only).',
+      'Local checks use PATH, known standalone paths, and official `orca agent installed` / `agent hooks status`.',
       'Hooks isolate to Orca sessions only (Codex originator=orca_*, Antigravity agy-sessions path, or ORCA_PANE_KEY env).'
     ]
   }
@@ -172,7 +232,7 @@ async function main() {
     return
   }
 
-  console.log('=== Orca Orchestration Toggle Doctor ===')
+  console.log('=== Orca Orchestration Toggle Doctor (local) ===')
   console.log(`Install status: ${report.installStatus.toUpperCase()} (providers: ${selectedProviders.join(', ') || 'none'})`)
   if (report.pending.length > 0) {
     for (const reason of report.pending) {
@@ -183,7 +243,7 @@ async function main() {
   console.log(
     `Runtime guard: ${runtimeStatus}` +
       (runtime
-        ? ` (plugin v${runtime.version}, hook v${PLUGIN_VERSION}, pid ${runtime.pid}, alive=${runtime.alive})`
+        ? ` (plugin v${runtime.version}, hook v${PLUGIN_VERSION}, host ${runtime.hostName ?? '?'}, pid ${runtime.pid}, alive=${runtime.alive})`
         : ` (expected v${PLUGIN_VERSION}; hooks stay suppressed until plugin activates in Orca)`)
   )
   if (runtimeStatus === 'version_mismatch') {
@@ -194,16 +254,20 @@ async function main() {
   console.log(`Worker markers: ${report.workerSessionMarkers}${args.clearWorkers ? ` (cleared ${clearedWorkers})` : ''}`)
   console.log(`Node on PATH: ${report.nodeOnPath ?? 'NOT FOUND'}`)
   console.log(`Orca plugin: ${report.orcaPluginStatus}`)
+  const bindingKeys = Object.keys(remoteBindings)
   console.log(
-    `Codex: ${report.codex.available ? `${report.codex.source} (${report.codex.binaryPath})` : 'missing'} | skill: ${report.codex.skillInstalled ? 'installed' : 'MISSING'} | hook: ${!report.codex.hooksJsonValid ? 'INVALID JSON' : report.codex.hookInstalled ? 'installed' : 'missing'} | trust: ${report.codex.trustStatus}${report.codex.trustKey ? ` (${report.codex.trustKey})` : ''}`
+    `Remote bindings: ${bindingKeys.length > 0 ? bindingKeys.map((k) => `${k} -> ${remoteBindings[k].environment} (${remoteBindings[k].label})`).join(', ') : 'none'}`
+  )
+  console.log(
+    `Codex: ${formatProviderSource(report.codex)} | skill: ${report.codex.skillInstalled ? 'installed' : 'MISSING'} | hook: ${!report.codex.hooksJsonValid ? 'INVALID JSON' : report.codex.hookInstalled ? 'installed' : 'missing'} | trust: ${report.codex.trustStatus}${report.codex.trustKey ? ` (${report.codex.trustKey})` : ''}`
   )
   if (report.codex.staleProcesses.length > 0) {
     console.log(`WARNING: stale codex process(es) started before hooks/config changed: ${report.codex.staleProcesses.map((p) => p.pid).join(', ')}`)
   }
   console.log(
-    `Antigravity: ${report.antigravity.available ? `${report.antigravity.source} (${report.antigravity.binaryPath})` : 'missing'} | skill: ${report.antigravity.skillInstalled ? 'installed' : 'MISSING'} | hook: ${!report.antigravity.hooksJsonValid ? 'INVALID JSON' : report.antigravity.hookInstalled ? 'installed' : 'missing'}`
+    `Antigravity: ${formatProviderSource(report.antigravity)} | skill: ${report.antigravity.skillInstalled ? 'installed' : 'MISSING'} | hook: ${!report.antigravity.hooksJsonValid ? 'INVALID JSON' : report.antigravity.hookInstalled ? 'installed' : 'missing'}`
   )
-  console.log('Note: toggle applies only to the Orca host running this plugin; remote/SSH workspaces show "ON (local)".')
+  console.log('Note: run `node scripts/doctor.mjs --environment <name>` to inspect a paired remote server.')
 }
 
 main().catch((error) => {

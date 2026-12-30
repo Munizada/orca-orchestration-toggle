@@ -15,16 +15,17 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
 | Windows 11 + Orca `1.4.326` + Codex `0.180.0` | **Confirmado em uso real** | Botão ao vivo, injeção `ON`/`OFF`, ida e volta com worker real, proteção contra recursão |
 | Windows 11 + Orca `1.4.326` + Antigravity `1.6.5` | **Confirmado em uso real** | Botão ao vivo, injeção `ON`/`OFF`, testes isolados com `agy acp` |
 | Ubuntu / macOS | **Apenas testes unitários no CI** | `node --test` verde no GitHub Actions; UI real do Orca ainda não validada |
-| Cliente pareado ↔ servidor Orca remoto | **Guarda testada em unidade** | Workspaces remotos/não confirmados exibem `ON (local)` em vez de fingir ativação remota; teste ao vivo notebook ↔ servidor pendente |
+| Cliente pareado ↔ servidor Orca remoto | **Pendente validação em 2 PCs** | Ponte via `scripts/state.mjs` + terminal efêmero (`--bind-remote`) coberta por testes unitários; validação ao vivo notebook ↔ PC pendente |
 | Claude Code | **Não suportado (adiado)** | Sem integração por enquanto |
 | Workspaces remotos SSH / WSL | **Não suportado (sinalizado `ON (local)`)** | Hosts remotos não executam hooks locais |
 
 ## Como funciona
 - **Plugin oficial do Orca** (`orca-plugin.json` + `main.mjs`): adiciona um item clicável via `statusBar.update` usando a permissão mínima **`workspace:read`** (lê o `hostId` do workspace em foco e escuta `workspace.changed`; zero rede, zero chamadas de IA).
-  - `Orchestration: OFF` — desligado (neutro).
-  - `Orchestration: ON` — ligado em workspace local e checagens locais OK (destaque).
-  - `Orchestration: ON !` — ligado localmente, mas há problema em um provedor **selecionado** (tooltip lista a causa + `node scripts/doctor.mjs`). Verificação ao ativar e ao ligar para `ON` — sem polling em segundo plano.
-  - `Orchestration: ON (local)` — ligado apenas neste host, enquanto o workspace em foco é remoto (`ssh:…` / `runtime:…`) ou não pôde ser confirmado (ex.: servidor remoto pareado). Nunca finge ativação remota.
+  - `Orchestration: OFF` / `ON` — estado do workspace local (destaque quando `ON` e sem alertas).
+  - `Orchestration: ON !` — alerta local em um provedor **selecionado** (tooltip lista a causa + `node scripts/doctor.mjs`). Verificação ao ativar e ao ligar para `ON` — sem polling em segundo plano.
+  - `Orchestration: ON (local)` — workspace remoto ou não confirmado sem vínculo explícito configurado.
+  - `Orchestration: ON (<label>)` / `OFF (<label>)` — estado do servidor Orca remoto confirmado via `scripts/state.mjs`.
+  - `Orchestration: N/A (<label>)` — servidor desconectado, timeout, versão incompatível ou identidade diferente (clicar tenta reler o status, nunca alterna às cegas).
 - **Hooks nativos** (`scripts/hook.mjs`):
   - **Codex:** `UserPromptSubmit` (`$orchestration`).
   - **Antigravity:** `PreInvocation` (`invocationNum === 0`, `/orchestration`).
@@ -43,7 +44,25 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
 - **Caminhos Windows com espaços:** suportados (`node "C:/Users/Nome Sobrenome/.../hook.mjs" <provider>` — aspas só entram quando há espaço, preservando o comando exato sem aspas onde já existe `trusted_hash`). Metacaracteres de shell (`& | ; ^ ( ) < > \` " '`) seguem bloqueados.
 
 ## Cliente ↔ Servidor Orca Remoto
-Ao conectar de um notebook a um servidor Orca remoto (`orca environment add`), instale este plugin **no servidor** que executa os agentes (`orca plugin install --environment <nome>`, ou rode o `setup` direto no servidor). Instalar só no notebook afeta apenas o estado local dele; `Orchestration: ON (local)` avisa sempre que o workspace for remoto ou não confirmado.
+O SDK do Orca (`1.4.326`) ainda não oferece API nativa para invocar comandos de plugins instalados em servidor pareado (rascunho de feature request em [docs/upstream-remote-plugin-command-issue.md](docs/upstream-remote-plugin-command-issue.md)).
+
+Para controlar o servidor com 1 clique sem portas extras, HTTP server, daemons nem tocar em terminais de agentes:
+1. Instale a `v1.2.0` tanto no **PC servidor** quanto no **notebook cliente**.
+2. Vincule explicitamente uma única vez no notebook:
+   ```powershell
+   # Windows (nome do ambiente em `orca environment list`)
+   .\setup.ps1 -BindRemote <nome-env> -RemoteLabel "PC Casa"
+   ```
+   Os vínculos ficam em `~/.orca/orchestration-toggle/remote-bindings.json` (estados independentes por máquina, validando `expectedHostId`).
+3. **Como funciona:** ao ativar, trocar de host ou clicar (**nunca** em loop/polling), o cliente abre 1 terminal efêmero via `orca terminal create/read/close --environment <env>`, chama o `scripts/state.mjs` instalado no servidor via `runtime-active.json` (reutilizando `lib/state-store.mjs` + `state.lock`), valida identidade + versão major, envia `--set on` ou `--set off` explícito, confirma a resposta antes de atualizar o botão e fecha somente o próprio terminal.
+   - **Tradeoff:** `terminal.create` pode piscar rapidamente uma aba efêmera (~1–2 s) no servidor antes de fechar.
+
+## Diagnóstico remoto e local
+```bash
+node scripts/doctor.mjs
+node scripts/doctor.mjs --environment <nome-env>   # inspeciona plugin/agentes/hooks do Orca no servidor pareado
+```
+A detecção combina `PATH`, caminhos standalone/gerenciados e os comandos oficiais `orca agent installed --json` + `orca agent hooks status --json` (`source: orca_runtime` evita recomendar reinstalação duplicada, mas ainda exige skill + hook + trust do Codex + runtime guard para `COMPLETE`).
 
 ## Instalação
 

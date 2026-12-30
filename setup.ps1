@@ -4,6 +4,10 @@ param(
   [switch]$InstallSkills,
   [switch]$ApproveCodexHook,
   [switch]$ApproveOrcaPlugin,
+  [string]$BindRemote,
+  [string]$RemoteHostKey,
+  [string]$RemoteLabel,
+  [string]$UnbindRemote,
   [switch]$Dev,
   [switch]$SkipTests
 )
@@ -15,6 +19,10 @@ if ($Providers) { $argsList += '--providers'; $argsList += $Providers }
 if ($InstallSkills) { $argsList += '--install-skills' }
 if ($ApproveCodexHook) { $argsList += '--approve-codex-hook' }
 if ($ApproveOrcaPlugin) { $argsList += '--approve-orca-plugin' }
+if ($BindRemote) { $argsList += '--bind-remote'; $argsList += $BindRemote }
+if ($RemoteHostKey) { $argsList += '--remote-host-key'; $argsList += $RemoteHostKey }
+if ($RemoteLabel) { $argsList += '--remote-label'; $argsList += $RemoteLabel }
+if ($UnbindRemote) { $argsList += '--unbind-remote'; $argsList += $UnbindRemote }
 if ($Dev) { $argsList += '--dev' }
 if ($SkipTests) { $argsList += '--skip-tests' }
 

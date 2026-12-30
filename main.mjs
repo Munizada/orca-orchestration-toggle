@@ -4,16 +4,19 @@ import { basename, dirname, join } from 'node:path'
 import {
   clearRuntimeActive,
   ensureStateFile,
+  readRemoteBindings,
   readStateForUi,
   resolveStatePath,
   toggleEnabled,
   writeRuntimeActive
 } from './lib/state-store.mjs'
+import { executeRemoteStateCommand } from './lib/remote-control.mjs'
 import {
   GEMINI_HOOK_KEY,
   detectEnvironment,
   isOurHookCommand,
-  probeCodexHookTrust
+  probeCodexHookTrust,
+  resolveOrcaBinary
 } from './scripts/install.mjs'
 
 const STATUS_ITEM_ID = 'orchestration-toggle'
@@ -25,6 +28,9 @@ let syncTimer = null
 let activeStatePath = null
 let checkSequence = 0
 let lastPublishedKey = null
+let lastHostKey = null
+let remoteBusy = false
+const remoteCache = new Map()
 
 function readJsonSafe(filePath) {
   if (!existsSync(filePath)) {
@@ -68,11 +74,31 @@ export async function resolveFocusedHostState(orca) {
   }
 }
 
+export function resolveBindingForHost(hostState, bindings) {
+  if (!bindings || typeof bindings !== 'object') {
+    return null
+  }
+  if (hostState.scope === 'remote' && hostState.hostId && bindings[hostState.hostId]) {
+    return { key: hostState.hostId, binding: bindings[hostState.hostId] }
+  }
+  if (hostState.scope === 'unknown' && bindings.unconfirmed) {
+    return { key: 'unconfirmed', binding: bindings.unconfirmed }
+  }
+  return null
+}
+
+function hostCacheKey(hostState, matchedBinding) {
+  if (matchedBinding) {
+    return `remote:${matchedBinding.key}:${matchedBinding.binding.environment}`
+  }
+  return `${hostState.scope}:${hostState.hostId ?? 'none'}`
+}
+
 export async function detectIntegrationWarnings(selectedProviders = null) {
   const warnings = []
   const codexHooksPath = join(homedir(), '.codex', 'hooks.json')
   const geminiHooksPath = join(homedir(), '.gemini', 'config', 'hooks.json')
-  const envInfo = detectEnvironment({ nodeOnPath: true, orcaBin: null })
+  const envInfo = detectEnvironment({ nodeOnPath: true })
   const checkCodex = selectedProviders
     ? selectedProviders.includes('codex')
     : envInfo.providers.codex.configDirExists || envInfo.providers.codex.available
@@ -134,13 +160,56 @@ export async function detectIntegrationWarnings(selectedProviders = null) {
   return warnings
 }
 
-export function statusPayload(enabled, warnings = [], hostState = { scope: 'local', hostId: 'local' }) {
+export function statusPayload(
+  enabled,
+  warnings = [],
+  hostState = { scope: 'local', hostId: 'local' },
+  remoteInfo = null
+) {
+  if (remoteInfo) {
+    const label = remoteInfo.label || 'remote'
+    if (remoteInfo.status === 'syncing') {
+      return {
+        id: STATUS_ITEM_ID,
+        text: `Orchestration: ... (${label})`,
+        icon: 'refresh',
+        tone: 'neutral',
+        tooltip: `Contacting remote Orca host "${label}" via existing paired connection...`
+      }
+    }
+    if (remoteInfo.status === 'unavailable') {
+      return {
+        id: STATUS_ITEM_ID,
+        text: `Orchestration: N/A (${label})`,
+        icon: 'warning',
+        tone: 'warning',
+        tooltip: `Remote host "${label}" unavailable (${remoteInfo.error || 'unconfirmed'}). Click to retry status check.`
+      }
+    }
+    if (remoteInfo.enabled) {
+      return {
+        id: STATUS_ITEM_ID,
+        text: `Orchestration: ON (${label})`,
+        icon: 'layers',
+        tone: 'accent',
+        tooltip: `Remote host "${label}" confirmed ON (v${remoteInfo.version}). Click to turn OFF remotely.`
+      }
+    }
+    return {
+      id: STATUS_ITEM_ID,
+      text: `Orchestration: OFF (${label})`,
+      icon: 'layers',
+      tone: 'neutral',
+      tooltip: `Remote host "${label}" confirmed OFF (v${remoteInfo.version}). Click to turn ON remotely.`
+    }
+  }
+
   if (!enabled) {
     const suffix =
       hostState.scope === 'remote'
-        ? ` (active workspace is on ${hostState.hostId})`
+        ? ` (active workspace is on ${hostState.hostId}; unbound)`
         : hostState.scope === 'unknown'
-          ? ' (local host only)'
+          ? ' (local host only; unbound)'
           : ''
     return {
       id: STATUS_ITEM_ID,
@@ -156,7 +225,7 @@ export function statusPayload(enabled, warnings = [], hostState = { scope: 'loca
       text: 'Orchestration: ON (local)',
       icon: 'warning',
       tone: 'warning',
-      tooltip: `Local host ON only — focused workspace runs on ${hostState.hostId}, where local hooks do NOT execute.`
+      tooltip: `Local host ON only — focused workspace runs on ${hostState.hostId}. Bind with node scripts/setup.mjs --bind-remote <env> to control remotely.`
     }
   }
   if (hostState.scope === 'unknown') {
@@ -166,7 +235,7 @@ export function statusPayload(enabled, warnings = [], hostState = { scope: 'loca
       icon: 'info',
       tone: 'warning',
       tooltip:
-        'Local host ON only — could not confirm focused workspace host (e.g. paired remote server). Hooks run only on this Orca host.'
+        'Local host ON only — could not confirm focused workspace host. Bind with node scripts/setup.mjs --bind-remote <env> --remote-host-key unconfirmed.'
     }
   }
   if (warnings.length > 0) {
@@ -192,11 +261,52 @@ function stateSyncKey(state) {
   return `${state.enabled}|${Array.isArray(state.providers) ? state.providers.join(',') : 'auto'}`
 }
 
-async function publishStatus(orca, statePath, verifyIntegrations = false) {
+async function queryRemoteStatus(orca, statePath, matchedBinding, hostState) {
+  const label = matchedBinding.binding.label || matchedBinding.binding.environment
+  const cacheKey = hostCacheKey(hostState, matchedBinding)
+  remoteBusy = true
+  try {
+    await orca.host.call('statusBar.update', statusPayload(false, [], hostState, { status: 'syncing', label }))
+    const res = await executeRemoteStateCommand({
+      orcaBin: resolveOrcaBinary(),
+      environment: matchedBinding.binding.environment,
+      action: 'status',
+      binding: matchedBinding.binding
+    })
+    const entry = res.ok
+      ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
+      : { status: 'unavailable', error: res.error || 'remote_unreachable', label }
+    remoteCache.set(cacheKey, entry)
+    await orca.host.call('statusBar.update', statusPayload(false, [], hostState, entry))
+    return entry
+  } finally {
+    remoteBusy = false
+  }
+}
+
+async function publishStatus(orca, statePath, verifyIntegrations = false, refreshRemote = false) {
   const seq = ++checkSequence
   const state = readStateForUi(statePath)
   const hostState = await resolveFocusedHostState(orca)
-  lastPublishedKey = `${stateSyncKey(state)}|${hostState.scope}|${hostState.hostId ?? ''}`
+  const bindings = readRemoteBindings(statePath)
+  const matchedBinding = resolveBindingForHost(hostState, bindings)
+  const currentHostKey = hostCacheKey(hostState, matchedBinding)
+  const hostChanged = lastHostKey !== currentHostKey
+  lastHostKey = currentHostKey
+  lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
+
+  if (matchedBinding) {
+    if (refreshRemote || hostChanged || !remoteCache.has(currentHostKey)) {
+      if (!remoteBusy) {
+        await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
+      }
+      return remoteCache.get(currentHostKey)?.enabled ?? false
+    }
+    const cached = remoteCache.get(currentHostKey)
+    await orca.host.call('statusBar.update', statusPayload(false, [], hostState, cached))
+    return cached?.enabled ?? false
+  }
+
   await orca.host.call('statusBar.update', statusPayload(state.enabled, [], hostState))
   if (state.enabled && verifyIntegrations && hostState.scope === 'local') {
     const warnings = await detectIntegrationWarnings(state.providers ?? null)
@@ -216,12 +326,59 @@ export default async function activate(orca) {
   } catch (error) {
     orca.log(`state init warning: ${error instanceof Error ? error.message : String(error)}`)
   }
-  // Signals to hooks that this plugin is enabled and running this exact version.
+  // Signals to hooks that this plugin is enabled, running this version, and exposes controlScript + hostId.
   writeRuntimeActive(statePath)
 
-  await publishStatus(orca, statePath, true)
+  await publishStatus(orca, statePath, true, true)
 
   orca.commands.register(COMMAND_ID, async () => {
+    if (remoteBusy) {
+      return 'Orchestration: sync already in progress'
+    }
+    const hostState = await resolveFocusedHostState(orca)
+    const bindings = readRemoteBindings(statePath)
+    const matchedBinding = resolveBindingForHost(hostState, bindings)
+    if (matchedBinding) {
+      const cacheKey = hostCacheKey(hostState, matchedBinding)
+      const label = matchedBinding.binding.label || matchedBinding.binding.environment
+      const cached = remoteCache.get(cacheKey)
+      // Never toggle blindly when remote state is unknown/unavailable: retry status read first.
+      if (!cached || cached.status !== 'ok') {
+        const refreshed = await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
+        orca.log(`Remote status (${label}): ${refreshed.status === 'ok' ? (refreshed.enabled ? 'ON' : 'OFF') : refreshed.error}`)
+        return refreshed.status === 'ok'
+          ? `Orchestration: ${refreshed.enabled ? 'ON' : 'OFF'} (${label})`
+          : `Orchestration: N/A (${label})`
+      }
+      const desired = !cached.enabled
+      remoteBusy = true
+      try {
+        await orca.host.call('statusBar.update', statusPayload(false, [], hostState, { status: 'syncing', label }))
+        const res = await executeRemoteStateCommand({
+          orcaBin: resolveOrcaBinary(),
+          environment: matchedBinding.binding.environment,
+          action: 'set',
+          desiredEnabled: desired,
+          binding: matchedBinding.binding
+        })
+        const nextEntry = res.ok
+          ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
+          : { status: 'unavailable', error: res.error || 'remote_update_failed', label }
+        remoteCache.set(cacheKey, nextEntry)
+        await orca.host.call('statusBar.update', statusPayload(false, [], hostState, nextEntry))
+        orca.log(
+          res.ok
+            ? `Remote orchestration mode (${label}): ${nextEntry.enabled ? 'ON' : 'OFF'}`
+            : `Remote orchestration error (${label}): ${nextEntry.error}`
+        )
+        return res.ok
+          ? `Orchestration: ${nextEntry.enabled ? 'ON' : 'OFF'} (${label})`
+          : `Orchestration: N/A (${label})`
+      } finally {
+        remoteBusy = false
+      }
+    }
+
     const next = toggleEnabled(statePath)
     await publishStatus(orca, statePath, next.enabled)
     orca.log(`Orchestration mode: ${next.enabled ? 'ON' : 'OFF'}`)
@@ -231,7 +388,8 @@ export default async function activate(orca) {
   try {
     eventSub = orca.events.on('workspace.changed', () => {
       const state = readStateForUi(statePath)
-      publishStatus(orca, statePath, state.enabled).catch(() => {})
+      // Re-reads remote state ONLY when the focused host key changes (zero polling).
+      publishStatus(orca, statePath, state.enabled, false).catch(() => {})
     })
   } catch {
     // Older Orca versions without workspace:read keep working with local state only.
@@ -253,7 +411,7 @@ export default async function activate(orca) {
           if (lastPublishedKey && lastPublishedKey.startsWith(prefix)) {
             return
           }
-          publishStatus(orca, statePath, state.enabled).catch(() => {})
+          publishStatus(orca, statePath, state.enabled, false).catch(() => {})
         }, 50)
       })
     }
@@ -265,6 +423,9 @@ export default async function activate(orca) {
 export function deactivate() {
   checkSequence += 1
   lastPublishedKey = null
+  lastHostKey = null
+  remoteBusy = false
+  remoteCache.clear()
   clearTimeout(syncTimer)
   syncTimer = null
   eventSub?.dispose()

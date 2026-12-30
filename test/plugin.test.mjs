@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,18 +12,28 @@ import {
   hashSessionId,
   isWorkerSession,
   migrateLegacyWorkerSessions,
+  readRemoteBindings,
   readRuntimeActive,
   readStateStrict,
+  removeRemoteBinding,
+  resolveControlScriptPath,
+  saveRemoteBinding,
+  setEnabled,
   setProviders,
   toggleEnabled,
   writeRuntimeActive,
   writeStateAtomic
 } from '../lib/state-store.mjs'
 import {
+  buildBootstrapCommand,
+  executeRemoteStateCommand,
+  parseFramedResponse
+} from '../lib/remote-control.mjs'
+import {
   isOrcaDispatchedWorkerPrompt,
   shouldInvokeOrchestration
 } from '../lib/orchestration-logic.mjs'
-import { resolveFocusedHostState, statusPayload } from '../main.mjs'
+import { resolveBindingForHost, resolveFocusedHostState, statusPayload } from '../main.mjs'
 import { evaluateHook } from '../scripts/hook.mjs'
 import {
   GEMINI_HOOK_KEY,
@@ -30,6 +41,7 @@ import {
   checkOfficialOrchestrationSkills,
   classifyInstallStatus,
   detectEnvironment,
+  detectOrcaAgents,
   installCodexHookConfig,
   installGeminiHookConfig,
   rotateBackups
@@ -663,5 +675,367 @@ describe('orchestration toggle plugin', () => {
     assert.equal(statusPayload(true, [], localHost).text, 'Orchestration: ON')
     assert.equal(statusPayload(true, [], localHost).tone, 'accent')
     assert.equal(statusPayload(false, [], remoteHost).text, 'Orchestration: OFF')
+  })
+
+  it('recognizes Orca-reported agents outside PATH without flagging complete without skill/hook', () => {
+    const fakeHome = join(dir, 'Remote User')
+    const orcaInfo = detectOrcaAgents('C:/Orca/orca.exe', {
+      runCli: (_bin, args) => {
+        if (args[1] === 'installed') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: { agents: [{ id: 'antigravity', name: 'Antigravity', default: false }] }
+            })
+          }
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            result: {
+              statuses: [
+                {
+                  agent: 'antigravity',
+                  state: 'installed',
+                  configPath: join(fakeHome, '.gemini', 'config', 'hooks.json'),
+                  managedHooksPresent: true
+                }
+              ]
+            }
+          })
+        }
+      }
+    })
+    const envInfo = detectEnvironment({
+      platform: 'win32',
+      home: fakeHome,
+      env: { LOCALAPPDATA: join(fakeHome, 'AppData', 'Local'), APPDATA: join(fakeHome, 'AppData', 'Roaming') },
+      nodeOnPath: 'v24.19.0',
+      orcaBin: 'C:/Orca/orca.exe',
+      orcaAgents: orcaInfo,
+      findOnPath: () => null,
+      existsSync: () => false
+    })
+    assert.equal(envInfo.providers.antigravity.available, true)
+    assert.equal(envInfo.providers.antigravity.source, 'orca_runtime')
+    assert.equal(envInfo.providers.antigravity.orcaManagedHook.state, 'installed')
+
+    // Orca listing alone must NOT mark the provider COMPLETE without skill + hook.
+    const summary = classifyInstallStatus({
+      selectedProviders: ['antigravity'],
+      nodeOnPath: true,
+      runtimeStatus: 'active',
+      orcaPluginInstalled: true,
+      providers: {
+        antigravity: {
+          available: envInfo.providers.antigravity.available,
+          hookInstalled: false,
+          hooksJsonValid: true,
+          skillInstalled: false
+        }
+      }
+    })
+    assert.equal(summary.status, 'not_ready')
+    assert.equal(summary.reasons.some((r) => r.includes('hook missing')), true)
+    assert.equal(summary.reasons.some((r) => r.includes('skill missing')), true)
+  })
+
+  it('stores explicit remote bindings separately and controls server state via scripts/state.mjs safely', () => {
+    const statePath = join(dir, 'state.json')
+    ensureStateFile(statePath)
+    setProviders(['codex', 'antigravity'], statePath)
+    const runtime = writeRuntimeActive(statePath, { hostName: 'HOME-PC', version: '1.2.0' })
+
+    // Remote bindings stay in remote-bindings.json and never pollute state.json.
+    saveRemoteBinding(
+      'unconfirmed',
+      {
+        environment: 'home-pc',
+        label: 'Home PC',
+        expectedHostId: runtime.hostId,
+        expectedHostName: 'HOME-PC'
+      },
+      statePath
+    )
+    assert.deepEqual(Object.keys(readStateStrict(statePath)).sort(), [
+      'enabled',
+      'providers',
+      'updatedAt',
+      'version'
+    ])
+    assert.equal(readRemoteBindings(statePath).unconfirmed.environment, 'home-pc')
+    assert.equal(
+      resolveBindingForHost({ scope: 'unknown', hostId: null }, readRemoteBindings(statePath))
+        ?.binding.environment,
+      'home-pc'
+    )
+
+    // Bootstrap command delegates directly to installed scripts/state.mjs (no duplicated logic).
+    const nonce = 'a1b2c3d4e5f6'
+    const cmd = buildBootstrapCommand(
+      ['--set', 'on', '--expect-host-id', runtime.hostId, '--expect-version-major', '1'],
+      nonce,
+      { statePathOverride: statePath }
+    )
+    assert.equal(cmd.includes('$'), false)
+    const run = spawnSync('node', ['-e', cmd.slice('node -e "'.length, -1)], { encoding: 'utf8' })
+    const parsed = parseFramedResponse(run.stdout.split(/\r?\n/), nonce)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.enabled, true)
+    assert.equal(parsed.hostId, runtime.hostId)
+    assert.equal(readStateStrict(statePath)?.enabled, true)
+    assert.deepEqual(readStateStrict(statePath)?.providers, ['codex', 'antigravity'])
+
+    // Explicit host identity mismatch must refuse mutation.
+    const mismatch = spawnSync(
+      process.execPath,
+      [
+        resolveControlScriptPath(),
+        '--set',
+        'off',
+        '--expect-host-id',
+        'host_wrong_machine',
+        '--nonce',
+        'deadbeef0001',
+        '--state-path',
+        statePath
+      ],
+      { encoding: 'utf8' }
+    )
+    const mismatchJson = parseFramedResponse(mismatch.stdout.split(/\r?\n/), 'deadbeef0001')
+    assert.equal(mismatchJson.ok, false)
+    assert.equal(mismatchJson.error, 'host_identity_mismatch')
+    assert.equal(readStateStrict(statePath)?.enabled, true)
+
+    // Version major mismatch must refuse mutation.
+    const verMismatch = spawnSync(
+      process.execPath,
+      [
+        resolveControlScriptPath(),
+        '--set',
+        'off',
+        '--expect-version-major',
+        '2',
+        '--nonce',
+        'deadbeef0002',
+        '--state-path',
+        statePath
+      ],
+      { encoding: 'utf8' }
+    )
+    const verJson = parseFramedResponse(verMismatch.stdout.split(/\r?\n/), 'deadbeef0002')
+    assert.equal(verJson.ok, false)
+    assert.equal(verJson.error, 'version_incompatible')
+    assert.equal(readStateStrict(statePath)?.enabled, true)
+
+    // Explicit set OFF is idempotent (calling twice stays OFF) and preserves providers.
+    setEnabled(false, statePath)
+    setEnabled(false, statePath)
+    assert.equal(readStateStrict(statePath)?.enabled, false)
+    assert.deepEqual(readStateStrict(statePath)?.providers, ['codex', 'antigravity'])
+    assert.equal(removeRemoteBinding('unconfirmed', statePath), true)
+    assert.deepEqual(readRemoteBindings(statePath), {})
+  })
+
+  it('handles wrapped terminal output, closes only its ephemeral handle, and fails safely on errors', async () => {
+    // 80-col wrapped JSON inside terminal.tail still parses cleanly.
+    const wrapped = parseFramedResponse(
+      [
+        'PS C:\\> node -e "..."',
+        'ORCH_BEGIN_abc123',
+        '{"ok":true,"enabled":true,"hostId":"host_12345678","ver',
+        'sion":"1.2.0"}',
+        'ORCH_END_abc123'
+      ],
+      'abc123'
+    )
+    assert.deepEqual(wrapped, {
+      ok: true,
+      enabled: true,
+      hostId: 'host_12345678',
+      version: '1.2.0'
+    })
+
+    const closedHandles = []
+    const binding = {
+      environment: 'home-pc',
+      label: 'Home PC',
+      expectedHostId: 'host_expected_1'
+    }
+
+    // Success path closes exact ephemeral handle and confirms enabled === true.
+    let capturedNonce = ''
+    const okRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home-pc',
+      action: 'set',
+      desiredEnabled: true,
+      binding,
+      localVersion: '1.2.0',
+      sleepFn: async () => {},
+      runCli: (_bin, args) => {
+        if (args[1] === 'create') {
+          const cmd = args[args.indexOf('--command') + 1]
+          const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1] ?? ''
+          const decoded = Buffer.from(b64, 'base64').toString('utf8')
+          capturedNonce = /const n="([a-f0-9]+)"/.exec(decoded)?.[1] ?? ''
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_eph_1' } } }) }
+        }
+        if (args[1] === 'read') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                terminal: {
+                  status: 'exited',
+                  tail: [
+                    `ORCH_BEGIN_${capturedNonce}`,
+                    JSON.stringify({ ok: true, enabled: true, hostId: 'host_expected_1', version: '1.2.0' }),
+                    `ORCH_END_${capturedNonce}`
+                  ]
+                }
+              }
+            })
+          }
+        }
+        if (args[1] === 'close') {
+          closedHandles.push(args[args.indexOf('--terminal') + 1])
+          return { status: 0, stdout: '{}' }
+        }
+        return { status: 1, stdout: '' }
+      }
+    })
+    assert.equal(okRes.ok, true)
+    assert.equal(okRes.enabled, true)
+    assert.deepEqual(closedHandles, ['term_eph_1'])
+
+    // Identity mismatch from server must reject even if terminal exits 0.
+    let mismatchNonce = ''
+    const badHostRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home-pc',
+      action: 'set',
+      desiredEnabled: true,
+      binding,
+      localVersion: '1.2.0',
+      sleepFn: async () => {},
+      runCli: (_bin, args) => {
+        if (args[1] === 'create') {
+          const cmd = args[args.indexOf('--command') + 1]
+          const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1] ?? ''
+          const decoded = Buffer.from(b64, 'base64').toString('utf8')
+          mismatchNonce = /const n="([a-f0-9]+)"/.exec(decoded)?.[1] ?? ''
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_eph_bad' } } }) }
+        }
+        if (args[1] === 'read') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                terminal: {
+                  status: 'exited',
+                  tail: [
+                    `ORCH_BEGIN_${mismatchNonce}`,
+                    JSON.stringify({ ok: true, enabled: true, hostId: 'host_other', version: '1.2.0' }),
+                    `ORCH_END_${mismatchNonce}`
+                  ]
+                }
+              }
+            })
+          }
+        }
+        return { status: 0, stdout: '{}' }
+      }
+    })
+    assert.equal(badHostRes.ok, false)
+    assert.equal(badHostRes.error, 'host_identity_mismatch')
+
+    // Unconfirmed echoed state (asked ON, got OFF) must fail confirmation.
+    let confirmNonce = ''
+    const badConfirmRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home-pc',
+      action: 'set',
+      desiredEnabled: true,
+      binding,
+      localVersion: '1.2.0',
+      sleepFn: async () => {},
+      runCli: (_bin, args) => {
+        if (args[1] === 'create') {
+          const cmd = args[args.indexOf('--command') + 1]
+          const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1] ?? ''
+          const decoded = Buffer.from(b64, 'base64').toString('utf8')
+          confirmNonce = /const n="([a-f0-9]+)"/.exec(decoded)?.[1] ?? ''
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_eph_c' } } }) }
+        }
+        if (args[1] === 'read') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                terminal: {
+                  status: 'exited',
+                  tail: [
+                    `ORCH_BEGIN_${confirmNonce}`,
+                    JSON.stringify({ ok: true, enabled: false, hostId: 'host_expected_1', version: '1.2.0' }),
+                    `ORCH_END_${confirmNonce}`
+                  ]
+                }
+              }
+            })
+          }
+        }
+        return { status: 0, stdout: '{}' }
+      }
+    })
+    assert.equal(badConfirmRes.ok, false)
+    assert.equal(badConfirmRes.error, 'confirmation_failed')
+
+    // Timeout path closes ONLY its exact handle and returns remote_timeout.
+    const timeoutClosed = []
+    const timeoutRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home-pc',
+      action: 'status',
+      binding,
+      localVersion: '1.2.0',
+      timeoutMs: 1,
+      sleepFn: async () => {},
+      runCli: (_bin, args) => {
+        if (args[1] === 'create') {
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_eph_2' } } }) }
+        }
+        if (args[1] === 'read') {
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { status: 'running', tail: [] } } }) }
+        }
+        if (args[1] === 'close') {
+          timeoutClosed.push(args[args.indexOf('--terminal') + 1])
+          return { status: 0, stdout: '{}' }
+        }
+        return { status: 1, stdout: '' }
+      }
+    })
+    assert.equal(timeoutRes.ok, false)
+    assert.equal(timeoutRes.error, 'remote_timeout')
+    assert.deepEqual(timeoutClosed, ['term_eph_2'])
+
+    // Button states show unavailable honestly.
+    const naBtn = statusPayload(false, [], { scope: 'remote', hostId: 'runtime:pc' }, {
+      status: 'unavailable',
+      error: 'host_identity_mismatch',
+      label: 'Home PC'
+    })
+    assert.equal(naBtn.text, 'Orchestration: N/A (Home PC)')
+    assert.equal(naBtn.tone, 'warning')
+    assert.match(naBtn.tooltip, /host_identity_mismatch/)
+
+    const remoteOnBtn = statusPayload(false, [], { scope: 'remote', hostId: 'runtime:pc' }, {
+      status: 'ok',
+      enabled: true,
+      version: '1.2.0',
+      label: 'Home PC'
+    })
+    assert.equal(remoteOnBtn.text, 'Orchestration: ON (Home PC)')
+    assert.equal(remoteOnBtn.tone, 'accent')
   })
 })

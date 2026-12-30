@@ -15,16 +15,17 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
 | Windows 11 + Orca `1.4.326` + Codex `0.180.0` | **Experimentally confirmed** | Live status bar toggle, `ON`/`OFF` turn injection, real worker round-trip, anti-recursion |
 | Windows 11 + Orca `1.4.326` + Antigravity `1.6.5` | **Experimentally confirmed** | Live status bar toggle, `ON`/`OFF` turn injection, isolated `agy acp` tests |
 | Ubuntu / macOS | **CI unit tests only** | GitHub Actions passes `node --test`; live Orca UI not yet verified on these OSes |
-| Paired client ↔ remote Orca server | **Unit-tested host guard** | Remote/unconfirmed workspaces show `ON (local)` instead of falsely claiming remote activation; live laptop ↔ server test pending |
+| Paired client ↔ remote Orca server | **Pending 2-PC live check** | `scripts/state.mjs` + ephemeral terminal bridge (`--bind-remote`) unit-tested; live laptop ↔ home PC verification pending |
 | Claude Code | **Unsupported (deferred)** | Not wired yet |
 | Remote SSH / WSL workspaces | **Unsupported (flagged `ON (local)`)** | Remote hosts cannot run desktop hook paths |
 
 ## How it works
 - **Official Orca plugin** (`orca-plugin.json` + `main.mjs`): contributes a clickable status bar item via `statusBar.update` using minimal **`workspace:read`** permission (reads focused workspace `hostId` and listens to `workspace.changed`; zero network, zero AI calls).
-  - `Orchestration: OFF` — disabled (neutral).
-  - `Orchestration: ON` — enabled on a local workspace and local checks passed (accent).
-  - `Orchestration: ON !` — enabled locally, but an issue was detected for a **selected** provider (warning tooltip lists the cause + `node scripts/doctor.mjs`). Checks run on activate and toggle `ON` — no background polling.
-  - `Orchestration: ON (local)` — enabled only on this host, while the focused workspace is remote (`ssh:…` / `runtime:…`) or could not be confirmed (e.g. paired remote server). Never claims remote activation.
+  - `Orchestration: OFF` / `ON` — local workspace state (accent when `ON` and checks pass).
+  - `Orchestration: ON !` — local issue detected for a **selected** provider (tooltip lists the cause + `node scripts/doctor.mjs`). Checks run on activate and toggle `ON` — no background polling.
+  - `Orchestration: ON (local)` — remote/unconfirmed workspace with no explicit binding configured.
+  - `Orchestration: ON (<label>)` / `OFF (<label>)` — bound remote Orca server state confirmed via `scripts/state.mjs`!
+  - `Orchestration: N/A (<label>)` — remote host disconnected, timed out, version-incompatible, or host identity mismatch (click retries status check instead of toggling blindly).
 - **Native provider hooks** (`scripts/hook.mjs`):
   - **Codex:** `UserPromptSubmit` (`$orchestration`).
   - **Antigravity:** `PreInvocation` (`invocationNum === 0`, `/orchestration`).
@@ -43,7 +44,26 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
 - **Windows paths with spaces:** supported (`node "C:/Users/First Last/.../hook.mjs" <provider>` — quotes are added only when spaces exist, keeping clean paths byte-identical for existing Codex `trusted_hash` entries). Shell metacharacters (`& | ; ^ ( ) < > \` " '`) are still rejected.
 
 ## Client ↔ Remote Orca Server
-When connecting from a laptop to a remote Orca server (`orca environment add`), install this plugin **on the server host** that runs the agents (`orca plugin install --environment <name>`, or run `setup` directly on that server). Installing only on the client laptop affects only the client's local state; `Orchestration: ON (local)` warns whenever a workspace is remote or unconfirmed.
+Orca's plugin SDK (`1.4.326`) does not expose a native API to invoke commands on an installed plugin running on a paired server (tracked in [docs/upstream-remote-plugin-command-issue.md](docs/upstream-remote-plugin-command-issue.md)).
+
+To control the paired server in one click without extra ports, HTTP servers, daemons, or touching agent terminals:
+1. Install `v1.2.0` on **both** the server PC (where the agents run) and the client laptop.
+2. Bind the client explicitly once:
+   ```powershell
+   # Windows (paired server environment from `orca environment list`)
+   .\setup.ps1 -BindRemote <env-name> -RemoteLabel "Home PC"
+   # If Orca omits the focused remote hostId on the paired client, use default key: unconfirmed
+   ```
+   Bindings live in `~/.orca/orchestration-toggle/remote-bindings.json` (independent per machine, storing `expectedHostId`).
+3. **How it works:** on activate, host switch, or button click (**never** on a timer/polling loop), the client opens one ephemeral terminal via `orca terminal create/read/close --environment <env>`, locates the server's installed `scripts/state.mjs` via `runtime-active.json` (reusing `lib/state-store.mjs` + cross-process `state.lock`), checks host identity + major version, sends explicit `--set on` or `--set off` (never blind toggle), confirms the echoed state, and closes only its own ephemeral handle.
+   - **Tradeoff:** Orca's `terminal.create` may briefly flash a transient tab (~1–2 s) on the server before closing.
+
+## Diagnostics
+```bash
+node scripts/doctor.mjs
+node scripts/doctor.mjs --environment <env-name>   # inspect Orca-side plugin/agents/hooks on a paired server
+```
+Agent detection combines `PATH`, known standalone/managed paths, and official `orca agent installed --json` + `orca agent hooks status --json` (`source: orca_runtime` avoids recommending duplicate installs, while still requiring skill + hook + Codex trust + runtime guard for `COMPLETE`).
 
 ## Install
 
