@@ -1,21 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_STATE_DIR,
+  STATE_LOCK_FILENAME,
   clearRuntimeActive,
   clearWorkerSessions,
-  resolveStatePath
+  resolveHostIdPath,
+  resolveRemoteBindingsPath,
+  resolveStatePath,
+  writeJsonAtomic
 } from '../lib/state-store.mjs'
 import { GEMINI_HOOK_KEY, PLUGIN_ROOT, backupFile, isOurHookCommand, probeCodexHookTrust } from './install.mjs'
-
-function writeJsonAtomic(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-  renameSync(tmp, filePath)
-}
 
 function readJsonObject(filePath) {
   if (!existsSync(filePath)) {
@@ -112,6 +109,15 @@ async function main() {
     }
     purgedRuntimeActive = clearRuntimeActive(args.statePath, null)
     clearedWorkers = clearWorkerSessions(args.statePath)
+    for (const extra of [
+      resolveRemoteBindingsPath(args.statePath),
+      resolveHostIdPath(args.statePath),
+      join(dirname(args.statePath), STATE_LOCK_FILENAME)
+    ]) {
+      if (existsSync(extra)) {
+        rmSync(extra, { force: true })
+      }
+    }
   }
   console.log(
     JSON.stringify(

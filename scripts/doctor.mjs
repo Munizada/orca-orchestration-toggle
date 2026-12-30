@@ -12,6 +12,7 @@ import {
   readStateStrict,
   resolveStatePath
 } from '../lib/state-store.mjs'
+import { listSavedEnvironments } from '../lib/remote-control.mjs'
 import {
   GEMINI_HOOK_KEY,
   PLUGIN_ROOT,
@@ -47,6 +48,7 @@ function parseArgs(argv) {
     else if (token === '--clear-workers') args.clearWorkers = true
     else if (token === '--environment' && argv[i + 1]) args.environment = argv[++i]
     else if (token.startsWith('--environment=')) args.environment = token.slice('--environment='.length)
+    else throw new Error(`Unknown argument: ${token}`)
   }
   return args
 }
@@ -258,6 +260,11 @@ async function main() {
   console.log(
     `Remote bindings: ${bindingKeys.length > 0 ? bindingKeys.map((k) => `${k} -> ${remoteBindings[k].environment} (${remoteBindings[k].label})`).join(', ') : 'none'}`
   )
+  if (remoteBindings.unconfirmed && orcaBin && listSavedEnvironments(orcaBin).length > 1) {
+    console.log(
+      'WARNING: binding "unconfirmed" is disabled while multiple paired Orca servers exist. Re-bind with an explicit --remote-host-key.'
+    )
+  }
   console.log(
     `Codex: ${formatProviderSource(report.codex)} | skill: ${report.codex.skillInstalled ? 'installed' : 'MISSING'} | hook: ${!report.codex.hooksJsonValid ? 'INVALID JSON' : report.codex.hookInstalled ? 'installed' : 'missing'} | trust: ${report.codex.trustStatus}${report.codex.trustKey ? ` (${report.codex.trustKey})` : ''}`
   )

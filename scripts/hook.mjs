@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -25,6 +25,9 @@ function readFirstLine(filePath) {
   }
   let fd
   try {
+    if (!statSync(filePath).isFile()) {
+      return null
+    }
     fd = openSync(filePath, 'r')
     const chunks = []
     let total = 0

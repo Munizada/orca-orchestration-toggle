@@ -5,7 +5,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync
@@ -17,7 +16,8 @@ import {
   DEFAULT_STATE_DIR,
   PLUGIN_VERSION,
   ensureStateFile,
-  resolveStatePath
+  resolveStatePath,
+  writeJsonAtomic
 } from '../lib/state-store.mjs'
 
 export const GEMINI_HOOK_KEY = 'orca-orchestration-toggle'
@@ -493,13 +493,6 @@ export function rotateBackups(backupDir, label, keep = MAX_BACKUPS_PER_LABEL) {
   }
 }
 
-function writeJsonAtomic(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-  renameSync(tmp, filePath)
-}
-
 export function backupFile(filePath, backupDir, label) {
   if (!existsSync(filePath)) {
     return null
@@ -572,6 +565,10 @@ export function probeCodexHookTrust(cwd = process.cwd(), pluginRoot = PLUGIN_ROO
     const resolvedBin = codexBin || 'codex'
     let child
     if (process.platform === 'win32') {
+      if (hasUnsafeHookPathChars(resolvedBin)) {
+        resolvePromise(null)
+        return
+      }
       if (resolvedBin.toLowerCase().endsWith('.exe')) {
         child = spawn(resolvedBin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
       } else {
@@ -667,8 +664,8 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (process.platform === 'win32' && hasSpacesInPath(PLUGIN_ROOT)) {
-    console.warn(
-      `WARNING: plugin path contains spaces (${PLUGIN_ROOT}). On Windows, prefer a path without spaces for Antigravity cmd /c compatibility.`
+    console.log(
+      `INFO: plugin path contains spaces (${PLUGIN_ROOT}); Windows hook commands will quote the script path safely.`
     )
   }
   const backupDir = join(dirname(args.statePath), 'backups')

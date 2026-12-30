@@ -36,7 +36,13 @@ function parseArgs(argv) {
     else if (token === '--expect-host-name' && argv[i + 1]) args.expectHostName = argv[++i]
     else if (token === '--expect-version-major' && argv[i + 1]) {
       args.expectVersionMajor = Number(argv[++i])
-    } else if (token === '--nonce' && argv[i + 1]) args.nonce = argv[++i]
+    } else if (token === '--nonce' && argv[i + 1]) {
+      const candidate = argv[++i]
+      if (!/^[a-f0-9]{8,32}$/i.test(candidate)) {
+        throw new Error('Invalid --nonce format.')
+      }
+      args.nonce = candidate
+    }
     else if (token === '--state-path' && argv[i + 1]) args.statePath = resolve(argv[++i])
     else throw new Error(`Unknown argument: ${token}`)
   }

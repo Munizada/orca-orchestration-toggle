@@ -10,7 +10,7 @@ import {
   toggleEnabled,
   writeRuntimeActive
 } from './lib/state-store.mjs'
-import { executeRemoteStateCommand } from './lib/remote-control.mjs'
+import { executeRemoteStateCommand, listSavedEnvironments } from './lib/remote-control.mjs'
 import {
   GEMINI_HOOK_KEY,
   detectEnvironment,
@@ -74,7 +74,7 @@ export async function resolveFocusedHostState(orca) {
   }
 }
 
-export function resolveBindingForHost(hostState, bindings) {
+export function resolveBindingForHost(hostState, bindings, options = {}) {
   if (!bindings || typeof bindings !== 'object') {
     return null
   }
@@ -82,6 +82,16 @@ export function resolveBindingForHost(hostState, bindings) {
     return { key: hostState.hostId, binding: bindings[hostState.hostId] }
   }
   if (hostState.scope === 'unknown' && bindings.unconfirmed) {
+    const savedCount =
+      typeof options.savedEnvironmentCount === 'number' ? options.savedEnvironmentCount : 1
+    // Refuse ambiguous fallback when multiple paired servers are saved so we never toggle the wrong machine.
+    if (savedCount > 1) {
+      return {
+        key: 'unconfirmed',
+        ambiguous: true,
+        binding: bindings.unconfirmed
+      }
+    }
     return { key: 'unconfirmed', binding: bindings.unconfirmed }
   }
   return null
@@ -291,24 +301,52 @@ async function publishStatus(orca, statePath, verifyIntegrations = false, refres
   const state = readStateForUi(statePath)
   const hostState = await resolveFocusedHostState(orca)
   const bindings = readRemoteBindings(statePath)
-  const matchedBinding = resolveBindingForHost(hostState, bindings)
+  const savedCount =
+    hostState.scope === 'unknown' && bindings.unconfirmed
+      ? listSavedEnvironments(resolveOrcaBinary()).length
+      : 1
+  const matchedBinding = resolveBindingForHost(hostState, bindings, {
+    savedEnvironmentCount: savedCount
+  })
   const currentHostKey = hostCacheKey(hostState, matchedBinding)
   const hostChanged = lastHostKey !== currentHostKey
-  lastHostKey = currentHostKey
-  lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
+
+  if (matchedBinding?.ambiguous) {
+    lastHostKey = currentHostKey
+    lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
+    const label = matchedBinding.binding.label || matchedBinding.binding.environment
+    await orca.host.call(
+      'statusBar.update',
+      statusPayload(false, [], hostState, {
+        status: 'unavailable',
+        error: 'ambiguous_remote_servers',
+        detail: 'Multiple paired servers saved; bind an explicit hostId instead of "unconfirmed".',
+        label
+      })
+    )
+    return false
+  }
 
   if (matchedBinding) {
     if (refreshRemote || hostChanged || !remoteCache.has(currentHostKey)) {
-      if (!remoteBusy) {
-        await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
+      if (remoteBusy) {
+        // Keep previous lastHostKey so the next workspace.changed event refreshes once idle.
+        return remoteCache.get(currentHostKey)?.enabled ?? false
       }
+      lastHostKey = currentHostKey
+      lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
+      await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
       return remoteCache.get(currentHostKey)?.enabled ?? false
     }
+    lastHostKey = currentHostKey
+    lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
     const cached = remoteCache.get(currentHostKey)
     await orca.host.call('statusBar.update', statusPayload(false, [], hostState, cached))
     return cached?.enabled ?? false
   }
 
+  lastHostKey = currentHostKey
+  lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
   await orca.host.call('statusBar.update', statusPayload(state.enabled, [], hostState))
   if (state.enabled && verifyIntegrations && hostState.scope === 'local') {
     const warnings = await detectIntegrationWarnings(state.providers ?? null)
@@ -339,7 +377,26 @@ export default async function activate(orca) {
     }
     const hostState = await resolveFocusedHostState(orca)
     const bindings = readRemoteBindings(statePath)
-    const matchedBinding = resolveBindingForHost(hostState, bindings)
+    const savedCount =
+      hostState.scope === 'unknown' && bindings.unconfirmed
+        ? listSavedEnvironments(resolveOrcaBinary()).length
+        : 1
+    const matchedBinding = resolveBindingForHost(hostState, bindings, {
+      savedEnvironmentCount: savedCount
+    })
+    if (matchedBinding?.ambiguous) {
+      const label = matchedBinding.binding.label || matchedBinding.binding.environment
+      await orca.host.call(
+        'statusBar.update',
+        statusPayload(false, [], hostState, {
+          status: 'unavailable',
+          error: 'ambiguous_remote_servers',
+          detail: 'Multiple paired servers saved; bind an explicit hostId instead of "unconfirmed".',
+          label
+        })
+      )
+      return `Orchestration: N/A (${label})`
+    }
     if (matchedBinding) {
       const cacheKey = hostCacheKey(hostState, matchedBinding)
       const label = matchedBinding.binding.label || matchedBinding.binding.environment

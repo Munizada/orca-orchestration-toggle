@@ -183,6 +183,11 @@ async function handleRemoteBinding(flags, envInfo, statePath) {
       `Environment "${flags.bindRemote}" not found in \`orca environment list\`. Available: ${saved.map((e) => e.name || e.id).join(', ')}`
     )
   }
+  if (flags.remoteHostKey === 'unconfirmed' && saved.length > 1) {
+    throw new Error(
+      'Multiple paired Orca servers are saved. Refusing ambiguous "unconfirmed" binding — pass --remote-host-key <hostId> explicitly.'
+    )
+  }
   console.log(`Checking remote server identity for "${flags.bindRemote}" via existing Orca connection...`)
   const status = await executeRemoteStateCommand({
     orcaBin: envInfo.orca.cliPath,

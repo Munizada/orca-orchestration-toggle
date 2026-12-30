@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -10,6 +10,7 @@ import {
   countWorkerSessions,
   ensureStateFile,
   hashSessionId,
+  isSafeRegularFile,
   isWorkerSession,
   migrateLegacyWorkerSessions,
   readRemoteBindings,
@@ -21,6 +22,7 @@ import {
   setEnabled,
   setProviders,
   toggleEnabled,
+  withStateLock,
   writeRuntimeActive,
   writeStateAtomic
 } from '../lib/state-store.mjs'
@@ -1146,5 +1148,86 @@ describe('orchestration toggle plugin', () => {
     assert.equal(json.ok, true)
     assert.equal(json.providers, null)
     assert.equal(json.providersMode, 'auto_all')
+  })
+
+  it('hardens bootstrap script verification, nonce validation, control chars, and unconfirmed multi-server guard', async () => {
+    // Reject invalid nonce and control characters in environment/worktree.
+    assert.throws(() => buildBootstrapCommand(['--status'], 'bad;nonce'))
+    const ctrlEnv = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home\npc',
+      action: 'status'
+    })
+    assert.equal(ctrlEnv.ok, false)
+    assert.equal(ctrlEnv.error, 'environment_not_configured')
+
+    const badNonce = spawnSync(
+      process.execPath,
+      [resolveControlScriptPath(), '--status', '--nonce', 'not-a-hex-nonce'],
+      { encoding: 'utf8' }
+    )
+    assert.equal(JSON.parse(badNonce.stdout).ok, false)
+
+    // Bootstrap refuses tampered controlScript pointing outside an orchestration-toggle package.
+    const fakeStatePath = join(dir, 'tampered-state.json')
+    const evilScript = join(dir, 'evil', 'scripts', 'state.mjs')
+    mkdirSync(join(dir, 'evil', 'scripts'), { recursive: true })
+    writeFileSync(evilScript, 'console.log("PWNED")', 'utf8')
+    writeRuntimeActive(fakeStatePath, { controlScript: evilScript })
+    const tamperedCmd = buildBootstrapCommand(['--status'], 'abcd1234ef56', {
+      statePathOverride: fakeStatePath
+    })
+    const tamperedRun = spawnSync(
+      'node',
+      ['-e', tamperedCmd.slice('node -e "'.length, -1)],
+      { encoding: 'utf8' }
+    )
+    const tamperedParsed = parseFramedResponse(tamperedRun.stdout.split(/\r?\n/), 'abcd1234ef56')
+    assert.equal(tamperedParsed.ok, false)
+    assert.equal(tamperedParsed.error, 'control_script_invalid')
+    assert.equal(tamperedRun.stdout.includes('PWNED'), false)
+
+    // Unconfirmed binding MUST refuse automatic targeting when multiple paired servers exist.
+    const bindings = {
+      unconfirmed: {
+        environment: 'home-pc',
+        label: 'Home PC',
+        expectedHostId: 'host_pc_1'
+      }
+    }
+    assert.equal(
+      resolveBindingForHost({ scope: 'unknown', hostId: null }, bindings, { savedEnvironmentCount: 1 })
+        ?.ambiguous,
+      undefined
+    )
+    assert.equal(
+      resolveBindingForHost({ scope: 'unknown', hostId: null }, bindings, { savedEnvironmentCount: 2 })
+        ?.ambiguous,
+      true
+    )
+
+    // Ownership-verified lock removes its own lock and rejects symlinks as regular state files.
+    const lockState = join(dir, 'lock-state.json')
+    writeStateAtomic({ enabled: false }, lockState)
+    withStateLock(lockState, () => {
+      assert.equal(isSafeRegularFile(join(dir, 'state.lock')), true)
+    })
+    assert.equal(isSafeRegularFile(join(dir, 'state.lock')), false)
+
+    // Symlink check: skip gracefully if OS forbids unprivileged symlinks on Windows.
+    const linkTarget = join(dir, 'real.json')
+    const linkPath = join(dir, 'link.json')
+    writeFileSync(linkTarget, '{"version":1,"enabled":true}', 'utf8')
+    let symlinkCreated = false
+    try {
+      symlinkSync(linkTarget, linkPath, 'file')
+      symlinkCreated = true
+    } catch {
+      symlinkCreated = false
+    }
+    if (symlinkCreated) {
+      assert.equal(isSafeRegularFile(linkPath), false)
+      assert.equal(readStateStrict(linkPath), null)
+    }
   })
 })

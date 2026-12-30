@@ -15,7 +15,7 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
 | Windows 11 + Orca `1.4.326` + Codex `0.180.0` | **Confirmado em uso real** | Botão ao vivo, injeção `ON`/`OFF`, ida e volta com worker real, proteção contra recursão |
 | Windows 11 + Orca `1.4.326` + Antigravity `1.6.5` | **Confirmado em uso real** | Botão ao vivo, injeção `ON`/`OFF`, testes isolados com `agy acp` |
 | Ubuntu / macOS | **Apenas testes unitários no CI** | `node --test` verde no GitHub Actions; UI real do Orca ainda não validada |
-| Cliente pareado ↔ servidor Orca remoto | **Pendente validação em 2 PCs** | Ponte via `scripts/state.mjs` + terminal efêmero (`--bind-remote`) coberta por testes unitários; validação ao vivo notebook ↔ PC pendente |
+| Cliente pareado ↔ servidor Orca remoto | **Validado ao vivo (Windows ↔ Windows)** | Testado entre `DESKTOP-H0VJRF4` (`1.4.326`) e `DESKTOP-R9KJMRB` (`1.4.327`): ON/OFF remoto, isolamento local, hooks Codex e Antigravity, troca `Antigravity → Codex`, workers reais, marcadores anti-recursão e fechamento dos terminais efêmeros |
 | Claude Code | **Não suportado (adiado)** | Sem integração por enquanto |
 | Workspaces remotos SSH / WSL | **Não suportado (sinalizado `ON (local)`)** | Hosts remotos não executam hooks locais |
 
@@ -129,8 +129,12 @@ Passe `--purge-state` / `-PurgeState` para remover também `state.json`, `runtim
 - Permissão mínima: apenas `workspace:read` (para detectar se o workspace em foco roda em host remoto via `hostId` / `workspace.changed`). Sem permissões de escrita, terminal, segredos ou rede.
 - Zero rede, zero telemetria e zero chamadas extras de IA.
 - Nunca grava prompts, transcrições ou credenciais (marcadores são arquivos vazios com nome SHA-256).
+- Os backups em `~/.orca/orchestration-toggle/backups/` guardam até 5 cópias locais por arquivo dos seus próprios `hooks.json` / `config.toml` antes de editar (nunca enviados para fora).
+- O loader remoto usa Base64 apenas para escapar aspas entre `cmd.exe`, PowerShell e `sh` — **não** como mecanismo de segurança. No servidor, o loader rejeita symlinks, valida `orca-plugin.json` (`id: orchestration-toggle`) e `lib/state-store.mjs`, valida o formato do nonce e delega lock/validação/gravação ao `scripts/state.mjs`.
+- Vínculos remotos `unconfirmed` são bloqueados automaticamente quando há múltiplos servidores pareados salvos (exigindo `--remote-host-key` explícito).
+- **Fronteira de confiança honesta:** qualquer processo rodando com o mesmo usuário do SO já consegue alterar `~/.orca/orchestration-toggle/`; o plugin protege contra erros, ambiguidades e injeções, não contra comprometimento da própria conta do usuário.
 - Nunca altera `~/.codex/config.toml` silenciosamente nem auto-aprova fingerprints do Orca.
-- Avaliação fail-closed + rejeição de metacaracteres de shell no caminho do hook.
+- Avaliação fail-closed + rejeição de metacaracteres de shell em caminhos de hooks e na consulta ao Codex.
 
 ## Limitações conhecidas
 - **Toggle global:** o SDK do Orca (`statusBar.update`) é global, não por conversa/aba (pedido upstream em [stablyai/orca#94180](https://github.com/stablyai/orca/issues/94180)).

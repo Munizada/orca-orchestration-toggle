@@ -16,4 +16,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: node --check scripts/setup.mjs && node --check scripts/doctor.mjs && node --check scripts/state.mjs && node --check scripts/hook.mjs && node --check scripts/install.mjs && node --check scripts/uninstall.mjs
       - run: node --test test/plugin.test.mjs
