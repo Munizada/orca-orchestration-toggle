@@ -263,6 +263,19 @@ describe('orchestration toggle plugin', () => {
     assert.equal(shouldInvokeOrchestration('$other run'), false)
     assert.equal(shouldInvokeOrchestration('use /orchestration for this'), false)
     assert.equal(shouldInvokeOrchestration('use $ORCHESTRATION for this'), false)
+
+    // Provider switch handoff history mentioning $orchestration must not suppress the new turn.
+    const carriedOn =
+      '[Conversation context carried over from an earlier agent in this chat.\nPrior turn cited $orchestration and /orchestration.\n[End of prior conversation context. Respond to the user’s message below.]\n\nAnswer in one line whether mode is ON.'
+    assert.equal(shouldInvokeOrchestration(carriedOn), true)
+
+    const carriedSlash =
+      "[Conversation context carried over from an earlier agent in this chat.\nPrior context.\n[End of prior conversation context. Respond to the user's message below.]\n\n/compact"
+    assert.equal(shouldInvokeOrchestration(carriedSlash), false)
+
+    const carriedExplicit =
+      '[Conversation context carried over from an earlier agent in this chat.\nPrior context.\n[End of prior conversation context. Respond to the user’s message below.]\n\nUse /orchestration for this.'
+    assert.equal(shouldInvokeOrchestration(carriedExplicit), false)
   })
 
   it('stores hashed worker markers separately from enabled state so concurrent toggles cannot race', () => {
