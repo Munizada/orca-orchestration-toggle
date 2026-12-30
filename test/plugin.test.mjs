@@ -16,6 +16,7 @@ import {
 import { evaluateHook } from '../scripts/hook.mjs'
 import {
   GEMINI_HOOK_KEY,
+  buildHookCommand,
   installCodexHookConfig,
   installGeminiHookConfig
 } from '../scripts/install.mjs'
@@ -249,6 +250,11 @@ describe('orchestration toggle plugin', () => {
     assert.equal(installGeminiHookConfig(geminiPath, { backupDir, pluginRoot: altRoot }).changed, true)
     assert.equal(uninstallCodexHookConfig(codexPath, { backupDir }).changed, true)
     assert.equal(uninstallGeminiHookConfig(geminiPath, { backupDir }).changed, true)
+  })
+
+  it('rejects shell metacharacters in hook paths', () => {
+    assert.throws(() => buildHookCommand('antigravity', 'C:/tmp/bad&path/orca-orchestration-toggle'))
+    assert.throws(() => buildHookCommand('codex', 'C:/tmp/bad(path)/orca-orchestration-toggle'))
   })
 
   it('supports optional one-shot ON-to-OFF transition note when enabled', () => {

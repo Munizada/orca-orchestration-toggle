@@ -26,14 +26,23 @@ export function isOurHookCommand(command, pluginRoot = PLUGIN_ROOT) {
   return normalized.includes(exact) || LEGACY_MARKERS.some((marker) => normalized.includes(marker))
 }
 
-export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT) {
-  const scriptPath = normalizedHookScriptPath(pluginRoot)
-  // Keep Antigravity command quote-free because Orca wraps it in cmd /c cd /d <dir>&& <cmd>.
-  return `node ${scriptPath} ${provider}`
-}
-
 export function hasSpacesInPath(targetPath) {
   return /\s/.test(targetPath)
+}
+
+export function hasUnsafeHookPathChars(targetPath) {
+  return /[&|;^()<>`"']/.test(targetPath)
+}
+
+export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT) {
+  const scriptPath = normalizedHookScriptPath(pluginRoot)
+  if (hasUnsafeHookPathChars(scriptPath)) {
+    throw new Error(
+      `Caminho do plugin contém caracteres inseguros para execução em shell (${scriptPath}). Mova para uma pasta simples sem & | ; ^ ( ) < > \` " '.`
+    )
+  }
+  // Keep Antigravity command quote-free because Orca wraps it in cmd /c cd /d <dir>&& <cmd>.
+  return `node ${scriptPath} ${provider}`
 }
 
 function writeJsonAtomic(filePath, value) {

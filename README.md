@@ -15,7 +15,7 @@ Botão global **`Orchestration: OFF / ON`** na barra de status oficial do **Orca
 - **Orca oficial** `>= 1.4.300` (aberto durante o setup).
 - **Node.js** `>= 20` no `PATH`.
 - **Skill oficial `orchestration`** já instalada no Orca para o provedor usado (este projeto **não** cria outra skill).
-- **Windows:** clone em um caminho **sem espaços** (ex.: `C:\tools\orca-orchestration-toggle`) por causa do `cmd /c` nos hooks do Antigravity.
+- **Windows:** clone em um caminho **sem espaços** nem caracteres especiais (`& | ; ^ ( ) < > " '`), por exemplo `C:\tools\orca-orchestration-toggle`, por causa do `cmd /c` nos hooks do Antigravity.
 
 ## Instalação (1 comando)
 
@@ -61,6 +61,14 @@ orca plugin uninstall local.orchestration-toggle
 ```
 
 Adicione `-PurgeState` / `--purge-state` para apagar também `~/.orca/orchestration-toggle/state.json`. Backups ficam em `~/.orca/orchestration-toggle/backups/`.
+
+## Segurança e privacidade
+- **Zero permissões extras no Orca:** `capabilities: []` no `orca-plugin.json`.
+- **Zero chamadas de rede ou IA:** o plugin e os hooks funcionam 100% localmente.
+- **Zero coleta de conteúdo:** `~/.orca/orchestration-toggle/state.json` guarda apenas `enabled`, `updatedAt` e UUIDs opacos de sessão (limite de 200) — nunca texto de mensagens nem credenciais.
+- **Aprovação explícita:** `setup.mjs` nunca grava `~/.codex/config.toml` nem aprova o plugin no Orca sem confirmação explícita do usuário (e sempre cria backup antes de editar `hooks.json`/`config.toml`).
+- **Fail-closed:** em erro de leitura/parse, ausência de `session_id`/`conversationId` ou prompt de worker detectado, o hook não injeta nada.
+- **Caminho seguro:** o instalador recusa caminhos contendo metacaracteres de shell (`& | ; ^ ( ) < > \` " '`) ao registrar os hooks.
 
 ## Limitações conhecidas
 - **Toggle global:** o SDK oficial do Orca só permite itens globais na barra de status (não por aba/conversa).
