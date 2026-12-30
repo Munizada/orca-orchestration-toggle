@@ -52,8 +52,10 @@ Para controlar o servidor com 1 clique sem portas extras, HTTP server, daemons n
    ```powershell
    # Windows (nome do ambiente em `orca environment list`)
    .\setup.ps1 -BindRemote <nome-env> -RemoteLabel "PC Casa"
+   # Opcional: passe -RemoteWorktree id:<worktree-id> se o servidor não tiver worktree ativo
    ```
-   Os vínculos ficam em `~/.orca/orchestration-toggle/remote-bindings.json` (estados independentes por máquina, validando `expectedHostId`).
+   Os vínculos ficam em `~/.orca/orchestration-toggle/remote-bindings.json` (estados independentes por máquina, gravando o `hostId` persistente do plugin — diferente do `runtimeId` do Orca).
+   Arquivos `state.json` legados sem `providers` retornam `providers: null` / `providersMode: "auto_all"` (comportamento retrocompatível esperado — não é erro de migração).
 3. **Como funciona:** ao ativar, trocar de host ou clicar (**nunca** em loop/polling), o cliente abre 1 terminal efêmero via `orca terminal create/read/close --environment <env>`, chama o `scripts/state.mjs` instalado no servidor via `runtime-active.json` (reutilizando `lib/state-store.mjs` + `state.lock`), valida identidade + versão major, envia `--set on` ou `--set off` explícito, confirma a resposta antes de atualizar o botão e fecha somente o próprio terminal.
    - **Tradeoff:** `terminal.create` pode piscar rapidamente uma aba efêmera (~1–2 s) no servidor antes de fechar.
 

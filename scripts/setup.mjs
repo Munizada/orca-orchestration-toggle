@@ -48,7 +48,8 @@ function parseFlags(argv) {
     bindRemote: null,
     unbindRemote: null,
     remoteHostKey: 'unconfirmed',
-    remoteLabel: null
+    remoteLabel: null,
+    remoteWorktree: null
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -62,6 +63,7 @@ function parseFlags(argv) {
     else if (arg === '--unbind-remote' && argv[i + 1]) flags.unbindRemote = argv[++i]
     else if (arg === '--remote-host-key' && argv[i + 1]) flags.remoteHostKey = argv[++i]
     else if (arg === '--remote-label' && argv[i + 1]) flags.remoteLabel = argv[++i]
+    else if (arg === '--remote-worktree' && argv[i + 1]) flags.remoteWorktree = argv[++i]
     else if (arg === '--providers' && argv[i + 1]) {
       const parsed = normalizeProviders(argv[++i].split(','))
       if (!parsed) {
@@ -86,6 +88,7 @@ Options:
   --bind-remote <env>       Explicitly bind a saved paired Orca environment to control it from this button
   --remote-host-key <key>   Host key for binding (e.g. runtime:... or "unconfirmed" for paired clients)
   --remote-label <label>    Short label shown on the status bar button for the bound server
+  --remote-worktree <sel>   Optional remote worktree selector for ephemeral terminal creation
   --unbind-remote <key>     Remove an existing remote binding
   --dev                     Load as a development folder (orca plugin dev load) instead of a fixed copy
   --skip-tests              Skip initial unit tests
@@ -184,11 +187,12 @@ async function handleRemoteBinding(flags, envInfo, statePath) {
   const status = await executeRemoteStateCommand({
     orcaBin: envInfo.orca.cliPath,
     environment: flags.bindRemote,
+    worktreeSelector: flags.remoteWorktree,
     action: 'status'
   })
   if (!status.ok) {
     throw new Error(
-      `Could not verify remote server "${flags.bindRemote}" (${status.error || 'unknown_error'}). Make sure the server is online with v1.2.0+ installed.`
+      `Could not verify remote server "${flags.bindRemote}" (${status.error || 'unknown_error'}${status.detail ? `: ${status.detail}` : ''}). Make sure the server is online with v1.2.0+ installed.`
     )
   }
   if (!isCompatibleVersion(PLUGIN_VERSION, status.version)) {
@@ -217,7 +221,8 @@ async function handleRemoteBinding(flags, envInfo, statePath) {
       environment: flags.bindRemote,
       label,
       expectedHostId: status.hostId,
-      expectedHostName: status.hostName
+      expectedHostName: status.hostName,
+      ...(flags.remoteWorktree ? { worktree: flags.remoteWorktree } : {})
     },
     statePath
   )

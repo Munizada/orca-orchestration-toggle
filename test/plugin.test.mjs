@@ -26,8 +26,10 @@ import {
 } from '../lib/state-store.mjs'
 import {
   buildBootstrapCommand,
+  classifyCliFailure,
   executeRemoteStateCommand,
-  parseFramedResponse
+  parseFramedResponse,
+  sanitizeDetail
 } from '../lib/remote-control.mjs'
 import {
   isOrcaDispatchedWorkerPrompt,
@@ -1037,5 +1039,112 @@ describe('orchestration toggle plugin', () => {
     })
     assert.equal(remoteOnBtn.text, 'Orchestration: ON (Home PC)')
     assert.equal(remoteOnBtn.tone, 'accent')
+  })
+
+  it('classifies CLI failures without hiding causes, redacts secrets, and retries with remote worktree', async () => {
+    assert.equal(
+      sanitizeDetail('failed connecting via orca://pair?code=SECRET123&authToken=TOK999'),
+      'failed connecting via orca://pair?[redacted]'
+    )
+    assert.equal(
+      classifyCliFailure({ status: null, error: { code: 'ETIMEDOUT' } }).error,
+      'cli_timeout'
+    )
+    assert.equal(
+      classifyCliFailure({ status: null, error: { code: 'ENOENT', message: 'missing orca' } }).error,
+      'cli_spawn_failed'
+    )
+    assert.equal(
+      classifyCliFailure({
+        status: 1,
+        stdout: JSON.stringify({ error: { code: 'not_permitted', message: 'pairing lacks grant' } })
+      }).error,
+      'remote_permission_denied'
+    )
+    assert.equal(
+      classifyCliFailure({
+        status: 1,
+        stdout: JSON.stringify({ error: { code: 'invalid_argument', message: 'Unknown Orca server' } })
+      }).error,
+      'remote_invalid_argument'
+    )
+
+    // Falls back once to first remote worktree when server requires --worktree.
+    const calls = []
+    let worktreeNonce = ''
+    const fallbackRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'pc de casa',
+      action: 'status',
+      localVersion: '1.2.1',
+      sleepFn: async () => {},
+      runCli: (_bin, args) => {
+        calls.push(args)
+        if (args[1] === 'create' && !args.includes('--worktree')) {
+          return {
+            status: 1,
+            stdout: JSON.stringify({ error: { code: 'invalid_params', message: 'No active worktree' } })
+          }
+        }
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ result: { worktrees: [{ id: 'wt-1' }] } })
+          }
+        }
+        if (args[1] === 'create' && args.includes('--worktree')) {
+          const cmd = args[args.indexOf('--command') + 1]
+          const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1] ?? ''
+          worktreeNonce = /const n="([a-f0-9]+)"/.exec(Buffer.from(b64, 'base64').toString('utf8'))?.[1] ?? ''
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_wt_1' } } }) }
+        }
+        if (args[1] === 'read') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                terminal: {
+                  status: 'exited',
+                  tail: [
+                    `ORCH_BEGIN_${worktreeNonce}`,
+                    JSON.stringify({ ok: true, enabled: false, providers: null, providersMode: 'auto_all', hostId: 'host_pc_1', version: '1.2.1' }),
+                    `ORCH_END_${worktreeNonce}`
+                  ]
+                }
+              }
+            })
+          }
+        }
+        return { status: 0, stdout: '{}' }
+      }
+    })
+    assert.equal(fallbackRes.ok, true)
+    assert.equal(fallbackRes.providersMode, 'auto_all')
+    assert.equal(calls.some((c) => c[0] === 'terminal' && c[1] === 'create' && c.includes('id:wt-1')), true)
+
+    // Long diagnostic tooltip stays within Orca's 256-char limit.
+    const longNa = statusPayload(false, [], { scope: 'remote', hostId: 'runtime:pc' }, {
+      status: 'unavailable',
+      error: 'remote_invalid_argument',
+      detail: 'x'.repeat(300),
+      label: 'PC Casa'
+    })
+    assert.equal(longNa.tooltip.length <= 256, true)
+    assert.match(longNa.tooltip, /remote_invalid_argument/)
+  })
+
+  it('reports providersMode auto_all for legacy state.json with providers omitted', () => {
+    const statePath = join(dir, 'legacy-state.json')
+    writeFileSync(statePath, JSON.stringify({ version: 1, enabled: false, updatedAt: null }))
+    writeRuntimeActive(statePath, { version: '1.2.1' })
+    const out = spawnSync(
+      process.execPath,
+      [resolveControlScriptPath(), '--status', '--state-path', statePath],
+      { encoding: 'utf8' }
+    )
+    const json = JSON.parse(out.stdout)
+    assert.equal(json.ok, true)
+    assert.equal(json.providers, null)
+    assert.equal(json.providersMode, 'auto_all')
   })
 })

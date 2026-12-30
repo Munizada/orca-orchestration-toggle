@@ -178,12 +178,13 @@ export function statusPayload(
       }
     }
     if (remoteInfo.status === 'unavailable') {
+      const reason = [remoteInfo.error || 'unconfirmed', remoteInfo.detail].filter(Boolean).join(': ')
       return {
         id: STATUS_ITEM_ID,
         text: `Orchestration: N/A (${label})`,
         icon: 'warning',
         tone: 'warning',
-        tooltip: `Remote host "${label}" unavailable (${remoteInfo.error || 'unconfirmed'}). Click to retry status check.`
+        tooltip: `Remote host "${label}" unavailable (${reason}). Click to retry status check.`.slice(0, 256)
       }
     }
     if (remoteInfo.enabled) {
@@ -270,12 +271,13 @@ async function queryRemoteStatus(orca, statePath, matchedBinding, hostState) {
     const res = await executeRemoteStateCommand({
       orcaBin: resolveOrcaBinary(),
       environment: matchedBinding.binding.environment,
+      worktreeSelector: matchedBinding.binding.worktree ?? null,
       action: 'status',
       binding: matchedBinding.binding
     })
     const entry = res.ok
       ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
-      : { status: 'unavailable', error: res.error || 'remote_unreachable', label }
+      : { status: 'unavailable', error: res.error || 'remote_unreachable', detail: res.detail || null, label }
     remoteCache.set(cacheKey, entry)
     await orca.host.call('statusBar.update', statusPayload(false, [], hostState, entry))
     return entry
@@ -357,13 +359,14 @@ export default async function activate(orca) {
         const res = await executeRemoteStateCommand({
           orcaBin: resolveOrcaBinary(),
           environment: matchedBinding.binding.environment,
+          worktreeSelector: matchedBinding.binding.worktree ?? null,
           action: 'set',
           desiredEnabled: desired,
           binding: matchedBinding.binding
         })
         const nextEntry = res.ok
           ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
-          : { status: 'unavailable', error: res.error || 'remote_update_failed', label }
+          : { status: 'unavailable', error: res.error || 'remote_update_failed', detail: res.detail || null, label }
         remoteCache.set(cacheKey, nextEntry)
         await orca.host.call('statusBar.update', statusPayload(false, [], hostState, nextEntry))
         orca.log(

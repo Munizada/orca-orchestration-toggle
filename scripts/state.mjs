@@ -101,8 +101,10 @@ export function runStateControl(args) {
       ...(!runtimeActive ? { error: 'plugin_inactive' } : !state ? { error: 'state_missing' } : {}),
       enabled: state ? state.enabled : null,
       providers: state?.providers ?? null,
+      providersMode: state?.providers ? 'explicit' : 'auto_all',
       hostId,
       hostName,
+      orcaRuntimeId: runtime?.runtimeId ?? null,
       version,
       runtimeActive,
       updatedAt: state?.updatedAt ?? null
@@ -134,8 +136,10 @@ export function runStateControl(args) {
       ok: true,
       enabled: confirmed.enabled,
       providers: confirmed.providers ?? null,
+      providersMode: confirmed.providers ? 'explicit' : 'auto_all',
       hostId,
       hostName,
+      orcaRuntimeId: runtime?.runtimeId ?? null,
       version,
       runtimeActive,
       updatedAt: confirmed.updatedAt

@@ -52,9 +52,11 @@ To control the paired server in one click without extra ports, HTTP servers, dae
    ```powershell
    # Windows (paired server environment from `orca environment list`)
    .\setup.ps1 -BindRemote <env-name> -RemoteLabel "Home PC"
+   # Optional: pass -RemoteWorktree id:<worktree-id> if the server has no active worktree context
    # If Orca omits the focused remote hostId on the paired client, use default key: unconfirmed
    ```
-   Bindings live in `~/.orca/orchestration-toggle/remote-bindings.json` (independent per machine, storing `expectedHostId`).
+   Bindings live in `~/.orca/orchestration-toggle/remote-bindings.json` (independent per machine, storing persistent plugin `hostId` — intentionally distinct from Orca's volatile `runtimeId`).
+   Legacy `state.json` files without `providers` report `providers: null` / `providersMode: "auto_all"` (expected backward-compatible default — not a migration error).
 3. **How it works:** on activate, host switch, or button click (**never** on a timer/polling loop), the client opens one ephemeral terminal via `orca terminal create/read/close --environment <env>`, locates the server's installed `scripts/state.mjs` via `runtime-active.json` (reusing `lib/state-store.mjs` + cross-process `state.lock`), checks host identity + major version, sends explicit `--set on` or `--set off` (never blind toggle), confirms the echoed state, and closes only its own ephemeral handle.
    - **Tradeoff:** Orca's `terminal.create` may briefly flash a transient tab (~1–2 s) on the server before closing.
 
