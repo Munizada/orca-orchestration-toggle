@@ -1,0 +1,6 @@
+.orca/
+node_modules/
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

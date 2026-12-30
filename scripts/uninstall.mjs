@@ -1,0 +1,131 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { DEFAULT_STATE_DIR, resolveStatePath } from '../lib/state-store.mjs'
+import { GEMINI_HOOK_KEY, isOurHookCommand } from './install.mjs'
+
+function writeJsonAtomic(filePath, value) {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.tmp`
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  renameSync(tmp, filePath)
+}
+
+function backupOnce(filePath, backupDir, label) {
+  if (!existsSync(filePath)) {
+    return null
+  }
+  mkdirSync(backupDir, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const target = join(backupDir, `${label}.pre-uninstall.${stamp}.bak`)
+  copyFileSync(filePath, target)
+  return target
+}
+
+function readJsonObject(filePath) {
+  if (!existsSync(filePath)) {
+    return null
+  }
+  const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')
+  const parsed = JSON.parse(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`JSON raiz inválido (esperado objeto): ${filePath}`)
+  }
+  return parsed
+}
+
+export function uninstallCodexHookConfig(codexHooksPath, options = {}) {
+  const { dryRun = false, backupDir = join(DEFAULT_STATE_DIR, 'backups') } = options
+  const doc = readJsonObject(codexHooksPath)
+  if (!doc || !doc.hooks || !Array.isArray(doc.hooks.UserPromptSubmit)) {
+    return { changed: false, path: codexHooksPath, backup: null }
+  }
+  const nextGroups = doc.hooks.UserPromptSubmit.map((group) => {
+    if (!Array.isArray(group?.hooks)) {
+      return group
+    }
+    const filtered = group.hooks.filter((entry) => !isOurHookCommand(entry?.command))
+    if (filtered.length === group.hooks.length) {
+      return group
+    }
+    return filtered.length === 0 ? null : { ...group, hooks: filtered }
+  }).filter((group) => group !== null)
+  if (JSON.stringify(nextGroups) === JSON.stringify(doc.hooks.UserPromptSubmit)) {
+    return { changed: false, path: codexHooksPath, backup: null }
+  }
+  const nextHooks = { ...doc.hooks }
+  if (nextGroups.length === 0) {
+    delete nextHooks.UserPromptSubmit
+  } else {
+    nextHooks.UserPromptSubmit = nextGroups
+  }
+  const backup = dryRun ? null : backupOnce(codexHooksPath, backupDir, 'codex-hooks.json')
+  if (!dryRun) {
+    writeJsonAtomic(codexHooksPath, { ...doc, hooks: nextHooks })
+  }
+  return { changed: true, path: codexHooksPath, backup }
+}
+
+export function uninstallGeminiHookConfig(geminiHooksPath, options = {}) {
+  const { dryRun = false, backupDir = join(DEFAULT_STATE_DIR, 'backups') } = options
+  const doc = readJsonObject(geminiHooksPath)
+  if (!doc || !(GEMINI_HOOK_KEY in doc)) {
+    return { changed: false, path: geminiHooksPath, backup: null }
+  }
+  const next = { ...doc }
+  delete next[GEMINI_HOOK_KEY]
+  const backup = dryRun ? null : backupOnce(geminiHooksPath, backupDir, 'gemini-hooks.json')
+  if (!dryRun) {
+    writeJsonAtomic(geminiHooksPath, next)
+  }
+  return { changed: true, path: geminiHooksPath, backup }
+}
+
+function parseArgs(argv) {
+  const args = {
+    dryRun: false,
+    purgeState: false,
+    statePath: resolveStatePath(),
+    codexHooksPath: join(homedir(), '.codex', 'hooks.json'),
+    geminiHooksPath: join(homedir(), '.gemini', 'config', 'hooks.json')
+  }
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (token === '--dry-run') args.dryRun = true
+    else if (token === '--purge-state') args.purgeState = true
+    else if (token === '--state-path' && argv[i + 1]) args.statePath = resolve(argv[++i])
+    else if (token === '--codex-hooks' && argv[i + 1]) args.codexHooksPath = resolve(argv[++i])
+    else if (token === '--gemini-hooks' && argv[i + 1]) args.geminiHooksPath = resolve(argv[++i])
+    else throw new Error(`Argumento desconhecido: ${token}`)
+  }
+  return args
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2))
+  const backupDir = join(dirname(args.statePath), 'backups')
+  const codex = uninstallCodexHookConfig(args.codexHooksPath, { dryRun: args.dryRun, backupDir })
+  const gemini = uninstallGeminiHookConfig(args.geminiHooksPath, { dryRun: args.dryRun, backupDir })
+  let purgedState = false
+  if (args.purgeState && !args.dryRun && existsSync(args.statePath)) {
+    rmSync(args.statePath, { force: true })
+    purgedState = true
+  }
+  console.log(
+    JSON.stringify({ dryRun: args.dryRun, codex, gemini, purgedState }, null, 2)
+  )
+  console.log(
+    '\nPara remover do Orca oficial:\n  orca plugin uninstall local.orchestration-toggle\n  # ou se carregado em modo dev:\n  orca plugin dev unload "' +
+      dirname(dirname(fileURLToPath(import.meta.url))) +
+      '"'
+  )
+}
+
+function isMainModule() {
+  return Boolean(process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+}
+
+if (isMainModule()) {
+  main()
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "orchestration-toggle",
+  "name": "Orchestration Toggle",
+  "version": "0.1.0",
+  "description": "Global ON/OFF status bar toggle for Orca's official orchestration skill via native Codex (UserPromptSubmit) and Antigravity (PreInvocation) hooks.",
+  "repository": "https://github.com/Munizada/orca-orchestration-toggle",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "capabilities": [],
+  "contributes": {
+    "commands": [
+      {
+        "id": "toggle",
+        "title": "Toggle Orchestration Mode"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "orchestration-toggle",
+        "text": "Orchestration: OFF",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Orchestration mode OFF — prompts run normally. Click to toggle.",
+        "alignment": "right",
+        "command": "toggle"
+      }
+    ]
+  }
+}
