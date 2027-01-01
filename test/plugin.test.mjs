@@ -54,6 +54,7 @@ import {
   uninstallCodexHookConfig,
   uninstallGeminiHookConfig
 } from '../scripts/uninstall.mjs'
+import { checkGitUpdateStatus, parseUpdateArgs } from '../scripts/update.mjs'
 
 describe('orchestration toggle plugin', () => {
   let dir
@@ -1231,5 +1232,15 @@ describe('orchestration toggle plugin', () => {
       assert.equal(isSafeRegularFile(linkPath), false)
       assert.equal(readStateStrict(linkPath), null)
     }
+  })
+
+  it('parses update flags and rejects non-git folders safely', () => {
+    assert.deepEqual(parseUpdateArgs(['--check', '--skip-tests']), {
+      checkOnly: true,
+      skipTests: true,
+      approveOrcaPlugin: false
+    })
+    assert.throws(() => parseUpdateArgs(['--unknown-flag']))
+    assert.deepEqual(checkGitUpdateStatus(dir), { ok: false, reason: 'not_a_git_repo' })
   })
 })

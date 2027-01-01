@@ -104,12 +104,17 @@ node scripts/doctor.mjs --clear-workers   # limpa marcadores se um preâmbulo co
 ```
 O `doctor.mjs` não consome tokens de IA nem altera `~/.codex/config.toml`. Verifica `state.json`, `runtime-active.json` (PID ativo + versão igual entre plugin e hook), marcadores de worker, Node no `PATH`, status do plugin no Orca, skills, validade dos `hooks.json`, trust do Codex e processos `codex` obsoletos.
 
-## Atualização
+## Atualização (1 comando)
 ```powershell
-git pull
-.\setup.ps1
+# Windows
+.\update.ps1          # baixa a versão nova, roda testes, atualiza no Orca e roda o doctor
+.\update.ps1 -Check   # só verifica se há atualização, sem mudar nada
+
+# macOS / Linux
+node scripts/update.mjs
+node scripts/update.mjs --check
 ```
-*(macOS/Linux: `git pull && node scripts/setup.mjs`.)* Reexecutar o setup mantém o plugin instalado no Orca e o `scripts/hook.mjs` na mesma versão; se divergirem, `runtime-active.json` suprime as injeções até atualizar.
+*(Usa `git pull --ff-only`, aborta se houver alterações locais sem commit e mantém o plugin no Orca e o `scripts/hook.mjs` sempre na mesma versão.)*
 
 ## Desinstalação
 Remove apenas os hooks deste plugin (preservando todos os demais) e, opcionalmente, o plugin do Orca e os arquivos de estado:
