@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { stdin, stdout } from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { PLUGIN_VERSION, readRuntimeActive, resolveStatePath } from '../lib/state-store.mjs'
+import { readPluginVersion, readRuntimeActive, resolveStatePath } from '../lib/state-store.mjs'
 import { PLUGIN_ROOT, resolveOrcaBinary } from './install.mjs'
 
 export function parseUpdateArgs(argv) {
@@ -142,7 +142,7 @@ async function syncPluginInOrca(flags) {
 
 async function main() {
   const flags = parseUpdateArgs(process.argv.slice(2))
-  console.log(`=== Orca Orchestration Toggle Update (current v${PLUGIN_VERSION}) ===`)
+  console.log(`=== Orca Orchestration Toggle Update (current v${readPluginVersion()}) ===`)
 
   const status = checkGitUpdateStatus(PLUGIN_ROOT)
   if (!status.ok) {
@@ -193,8 +193,9 @@ async function main() {
     }
   }
 
+  const latestVersion = readPluginVersion()
   const runtime = readRuntimeActive(resolveStatePath())
-  const needsOrcaSync = status.behind > 0 || !runtime || !runtime.alive || runtime.version !== PLUGIN_VERSION
+  const needsOrcaSync = status.behind > 0 || !runtime || !runtime.alive || runtime.version !== latestVersion
   console.log('\n[3/3] Syncing plugin in Orca and running doctor...')
   if (needsOrcaSync) {
     await syncPluginInOrca(flags)

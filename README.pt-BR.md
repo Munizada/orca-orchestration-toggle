@@ -20,7 +20,7 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
 | Workspaces remotos SSH / WSL | **Não suportado (sinalizado `ON (local)`)** | Hosts remotos não executam hooks locais |
 
 ## Como funciona
-- **Plugin oficial do Orca** (`orca-plugin.json` + `main.mjs`): adiciona um item clicável via `statusBar.update` usando a permissão mínima **`workspace:read`** (lê o `hostId` do workspace em foco e escuta `workspace.changed`; zero rede, zero chamadas de IA).
+- **Plugin oficial do Orca** (`orca-plugin.json` + `main.mjs`): adiciona um item clicável via `statusBar.update` usando o modo **`trusted-worker`** com permissão mínima **`workspace:read`** na API de host do Orca (lê o `hostId` do workspace em foco e escuta `workspace.changed`; zero rede, zero chamadas de IA).
   - `Orchestration: OFF` / `ON` — estado do workspace local (destaque quando `ON` e sem alertas).
   - `Orchestration: ON !` — alerta local em um provedor **selecionado** (tooltip lista a causa + `node scripts/doctor.mjs`). Verificação ao ativar e ao ligar para `ON` — sem polling em segundo plano.
   - `Orchestration: ON (local)` — workspace remoto ou não confirmado sem vínculo explícito configurado.
@@ -30,12 +30,12 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
   - **Codex:** `UserPromptSubmit` (`$orchestration`).
   - **Antigravity:** `PreInvocation` (`invocationNum === 0`, `/orchestration`).
 - **Isolamento exclusivo do Orca:** sessões abertas diretamente no Codex Desktop / `codex-tui` ou no Antigravity app / IDE / CLI são ignoradas. O hook só injeta quando há `ORCA_PANE_KEY` / `ORCA_AGENT_PANE`, `session_meta.payload.originator` começando com `orca` (Codex) ou `artifactDirectoryPath`/`transcriptPath` contendo `agy-sessions` (Antigravity).
-- **Guarda de execução e versão (`runtime-active.json`):** enquanto ativo, o worker do Orca grava `~/.orca/orchestration-toggle/runtime-active.json` (`{ version, pid, startedAt }`) e remove no `deactivate()` (validando o PID). Desabilitar o plugin nas configurações do Orca, PID morto ou divergência de versão entre plugin e hook bloqueiam as injeções automaticamente (fail-closed).
+- **Guarda de execução e versão (`runtime-active.json`):** enquanto ativo, o worker do Orca grava `~/.orca/orchestration-toggle/runtime-active.json` (`{ version, pid, startedAt, hostName, hostId, controlScript }`) e remove no `deactivate()` (validando o PID). Desabilitar o plugin nas configurações do Orca, PID morto ou divergência de versão entre plugin e hook bloqueiam as injeções automaticamente (fail-closed).
 - **Persistência local sem condição de corrida:**
   - `~/.orca/orchestration-toggle/state.json` guarda apenas `{ version, enabled, updatedAt, providers? }` (inicia em `OFF`, gravação atômica; `providers` salva o escopo escolhido para não gerar alerta `!` em provedor não selecionado).
   - `~/.orca/orchestration-toggle/worker-sessions/<sha256>` guarda marcadores vazios (máximo 200) para workers, evitando corrida com cliques no toggle e sem gravar IDs brutos nem prompts.
 - **Anti-recursão fail-closed:** ignora prompts de workers despachados (preâmbulo oficial e ponteiro Windows), subagentes aninhados do Antigravity (`rootConversationId !== conversationId`), sessões worker já vistas e qualquer erro ou identidade ausente.
-- **Coordenador ativo e econômico em tokens:** em `ON`, injeta uma dica curta (~68 tokens) orientando o agente a atuar como coordenador usando a skill oficial do Orca (dividindo descoberta/execução/verificação, despachando workers independentes em paralelo e usando modelos/esforço mais leves nos workers para subtarefas rotineiras sem mudar o chat principal; sem reinjetar `SKILL.md`). Em `OFF`, não injeta nada (`{}` / vazio).
+- **Coordenador ativo e econômico em tokens:** em `ON`, injeta uma dica curta (~115–125 tokens, 82 palavras) orientando o agente a atuar como coordenador usando a skill oficial do Orca (dividindo descoberta/execução/verificação, despachando workers independentes em paralelo, usando modelos/esforço mais leves nos workers para subtarefas rotineiras sem mudar o chat principal e verificando o diff ou checks/testes antes de responder; sem reinjetar `SKILL.md`). Em `OFF`, não injeta nada (`{}` / vazio).
 
 ## Pré-requisitos
 - **Orca oficial** `>= 1.4.300` (aberto durante o setup).
@@ -47,7 +47,7 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
 O SDK do Orca (`1.4.326`) ainda não oferece API nativa para invocar comandos de plugins instalados em servidor pareado (rascunho de feature request em [docs/upstream-remote-plugin-command-issue.md](docs/upstream-remote-plugin-command-issue.md)).
 
 Para controlar o servidor com 1 clique sem portas extras, HTTP server, daemons nem tocar em terminais de agentes:
-1. Instale a `v1.2.0` tanto no **PC servidor** quanto no **notebook cliente**.
+1. Instale a `v1.2.0+` tanto no **PC servidor** quanto no **notebook cliente**.
 2. Vincule explicitamente uma única vez no notebook:
    ```powershell
    # Windows (nome do ambiente em `orca environment list`)
@@ -128,10 +128,10 @@ node scripts/uninstall.mjs
 orca plugin uninstall local.orchestration-toggle
 ```
 
-Passe `--purge-state` / `-PurgeState` para remover também `state.json`, `runtime-active.json` e `worker-sessions/`. Os backups permanecem em `~/.orca/orchestration-toggle/backups/` (até 5 por arquivo). O desinstalador exibe o cabeçalho `[hooks.state.'...']` caso você queira remover o trust manualmente do `~/.codex/config.toml`.
+Passe `--purge-state` / `-PurgeState` para remover também `state.json`, `runtime-active.json`, `worker-sessions/`, `remote-bindings.json`, `host-id` e `state.lock` (apagar `host-id` invalida vínculos de clientes existentes para este host). Os backups permanecem em `~/.orca/orchestration-toggle/backups/` (até 5 por arquivo). O desinstalador exibe o cabeçalho `[hooks.state.'...']` caso você queira remover o trust manualmente do `~/.codex/config.toml`.
 
 ## Segurança e privacidade
-- Permissão mínima: apenas `workspace:read` (para detectar se o workspace em foco roda em host remoto via `hostId` / `workspace.changed`). Sem permissões de escrita, terminal, segredos ou rede.
+- Permissão do manifesto e modo de execução: declara apenas `workspace:read` na API de host do Orca (para detectar `hostId` / `workspace.changed`), mas roda como `execution: "trusted-worker"` (Node.js sem sandbox com acesso da conta do usuário do SO para ler/gravar `~/.orca/orchestration-toggle/`, inspecionar hooks dos provedores e executar `orca`, `where.exe`/`which` e `codex app-server`).
 - Zero rede, zero telemetria e zero chamadas extras de IA.
 - Nunca grava prompts, transcrições ou credenciais (marcadores são arquivos vazios com nome SHA-256).
 - Os backups em `~/.orca/orchestration-toggle/backups/` guardam até 5 cópias locais por arquivo dos seus próprios `hooks.json` / `config.toml` antes de editar (nunca enviados para fora).
@@ -144,7 +144,7 @@ Passe `--purge-state` / `-PurgeState` para remover também `state.json`, `runtim
 ## Limitações conhecidas
 - **Toggle global:** o SDK do Orca (`statusBar.update`) é global, não por conversa/aba (pedido upstream em [stablyai/orca#94180](https://github.com/stablyai/orca/issues/94180)).
 - **Somente local:** sessões SSH/WSL não chamam hooks do desktop.
-- **Prefixo `/caminho` e `$VAR`:** prompts iniciados por `/<texto>` ou `$<texto>` (ou que já citam `/orchestration` / `$orchestration`) são pulados de propósito para não interferir em comandos, skills explícitas, caminhos ou variáveis.
+- **Prefixo `/cmd` e `$VAR`:** prompts iniciados por `/cmd` de segmento único ou `$<texto>` (ou que já citam `/orchestration` / `$orchestration`) são pulados de propósito para não interferir em comandos, skills explícitas ou variáveis. Caminhos/rotas com múltiplos segmentos como `/api/orders` passam normalmente.
 - **Índice de trust do Codex:** o Codex indexa aprovações por posição (`user_prompt_submit:1:0`). Reordenar hooks acima do nosso exige nova aprovação; `ON !` e `doctor.mjs` detectam isso.
 
 ## Testes

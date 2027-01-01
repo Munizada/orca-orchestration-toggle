@@ -29,25 +29,33 @@ import {
 import {
   buildBootstrapCommand,
   classifyCliFailure,
+  defaultRunCliAsync,
   executeRemoteStateCommand,
+  listSavedEnvironmentsAsync,
   parseFramedResponse,
+  probeSavedEnvironments,
+  probeSavedEnvironmentsAsync,
   sanitizeDetail
 } from '../lib/remote-control.mjs'
 import {
   isOrcaDispatchedWorkerPrompt,
+  orchestrationInstruction,
   shouldInvokeOrchestration
 } from '../lib/orchestration-logic.mjs'
 import { resolveBindingForHost, resolveFocusedHostState, statusPayload } from '../main.mjs'
 import { evaluateHook } from '../scripts/hook.mjs'
 import {
   GEMINI_HOOK_KEY,
+  approveCodexTrustEntry,
   buildHookCommand,
   checkOfficialOrchestrationSkills,
   classifyInstallStatus,
   detectEnvironment,
   detectOrcaAgents,
+  hasUnsafeHookPathChars,
   installCodexHookConfig,
   installGeminiHookConfig,
+  resolveNodeCommand,
   rotateBackups
 } from '../scripts/install.mjs'
 import {
@@ -264,6 +272,18 @@ describe('orchestration toggle plugin', () => {
     assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /\/orchestration/)
     assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /active coordinator/i)
 
+    // Instruction itself requires verifying the diff or running checks/tests before answering.
+    for (const [provider, tokenRe] of [
+      ['codex', /\$orchestration/],
+      ['antigravity', /\/orchestration/]
+    ]) {
+      const instruction = orchestrationInstruction(provider)
+      assert.match(instruction, tokenRe)
+      assert.match(instruction, /active coordinator/i)
+      assert.match(instruction, /verify the diff/i)
+      assert.match(instruction, /checks\/tests/i)
+    }
+
     // Antigravity skips follow-up tool-loop invocations (invocationNum > 0).
     assert.equal(
       evaluateHook(
@@ -282,8 +302,14 @@ describe('orchestration toggle plugin', () => {
 
   it('skips slash commands, explicit skill calls, and duplicate orchestration invocations', () => {
     assert.equal(shouldInvokeOrchestration('Investigate circular bus lines'), true)
+    assert.equal(shouldInvokeOrchestration('/api/orders retorna 500'), true)
+    assert.equal(shouldInvokeOrchestration('/etc/hosts'), true)
     assert.equal(shouldInvokeOrchestration('/compact'), false)
+    assert.equal(shouldInvokeOrchestration('/compact now'), false)
+    assert.equal(shouldInvokeOrchestration('/orchestration fix'), false)
     assert.equal(shouldInvokeOrchestration('$other run'), false)
+    assert.equal(shouldInvokeOrchestration('$HOME'), false)
+    assert.equal(shouldInvokeOrchestration('$orchestration'), false)
     assert.equal(shouldInvokeOrchestration('use /orchestration for this'), false)
     assert.equal(shouldInvokeOrchestration('use $ORCHESTRATION for this'), false)
 
@@ -291,6 +317,14 @@ describe('orchestration toggle plugin', () => {
     const carriedOn =
       '[Conversation context carried over from an earlier agent in this chat.\nPrior turn cited $orchestration and /orchestration.\n[End of prior conversation context. Respond to the user’s message below.]\n\nAnswer in one line whether mode is ON.'
     assert.equal(shouldInvokeOrchestration(carriedOn), true)
+
+    const carriedPath =
+      '[Conversation context carried over from an earlier agent in this chat.\nPrior context.\n[End of prior conversation context. Respond to the user’s message below.]\n\n/api/orders retorna 500'
+    assert.equal(shouldInvokeOrchestration(carriedPath), true)
+
+    const carriedHosts =
+      '[Conversation context carried over from an earlier agent in this chat.\nPrior context.\n[End of prior conversation context. Respond to the user’s message below.]\n\n/etc/hosts'
+    assert.equal(shouldInvokeOrchestration(carriedHosts), true)
 
     const carriedSlash =
       "[Conversation context carried over from an earlier agent in this chat.\nPrior context.\n[End of prior conversation context. Respond to the user's message below.]\n\n/compact"
@@ -489,6 +523,36 @@ describe('orchestration toggle plugin', () => {
     assert.throws(() =>
       buildHookCommand('codex', 'C:/tmp/bad(path)/orca-orchestration-toggle', { platform: 'win32' })
     )
+    assert.equal(hasUnsafeHookPathChars('C:/tmp/%COMSPEC%/orca-orchestration-toggle'), true)
+    assert.equal(hasUnsafeHookPathChars('C:/tmp/a!b/orca-orchestration-toggle'), true)
+    assert.throws(() =>
+      buildHookCommand('codex', 'C:/tmp/%COMSPEC%/orca-orchestration-toggle', { platform: 'win32' })
+    )
+    assert.throws(() =>
+      buildHookCommand('antigravity', 'C:/tmp/a!b/orca-orchestration-toggle', { platform: 'win32' })
+    )
+    assert.equal(
+      buildHookCommand('codex', '/tmp/a;id/orca-orchestration-toggle', {
+        platform: 'linux',
+        nodeExecPath: '/usr/bin/node'
+      }),
+      "/usr/bin/node '/tmp/a;id/orca-orchestration-toggle/scripts/hook.mjs' codex"
+    )
+    assert.equal(
+      buildHookCommand('codex', '/tmp/$(id)/orca-orchestration-toggle', {
+        platform: 'linux',
+        nodeExecPath: '/usr/bin/node'
+      }),
+      "/usr/bin/node '/tmp/$(id)/orca-orchestration-toggle/scripts/hook.mjs' codex"
+    )
+    assert.equal(
+      buildHookCommand('codex', "/tmp/a'b/orca-orchestration-toggle", {
+        platform: 'linux',
+        nodeExecPath: '/usr/bin/node'
+      }),
+      "/usr/bin/node '/tmp/a'\\''b/orca-orchestration-toggle/scripts/hook.mjs' codex"
+    )
+    assert.equal(resolveNodeCommand('linux', '/opt/$HOME/node'), "'/opt/$HOME/node'")
     const posixCmd = buildHookCommand('codex', '/Users/test user/orca-orchestration-toggle', {
       platform: 'darwin',
       nodeExecPath: '/opt/homebrew/bin/node'
@@ -1232,6 +1296,146 @@ describe('orchestration toggle plugin', () => {
       assert.equal(isSafeRegularFile(linkPath), false)
       assert.equal(readStateStrict(linkPath), null)
     }
+  })
+
+  it('supports async CLI execution for environments, remote commands, and failure normalization', async () => {
+    // listSavedEnvironmentsAsync parses valid output and fails closed to [] when missing or non-zero.
+    assert.deepEqual(await listSavedEnvironmentsAsync(''), [])
+    assert.deepEqual(
+      await listSavedEnvironmentsAsync('orca', async () => ({ status: 1, stdout: '', stderr: 'fail' })),
+      []
+    )
+    assert.deepEqual(
+      await listSavedEnvironmentsAsync('orca', async () => ({
+        status: 0,
+        stdout: JSON.stringify({ result: { environments: [{ name: 'home-pc' }] } })
+      })),
+      [{ name: 'home-pc' }]
+    )
+
+    // executeRemoteStateCommand awaits async runCli across create, --worktree retry, read, and exact close.
+    const calls = []
+    const closedHandles = []
+    let nonce = ''
+    const asyncRes = await executeRemoteStateCommand({
+      orcaBin: 'orca',
+      environment: 'home-pc',
+      action: 'set',
+      desiredEnabled: true,
+      binding: { environment: 'home-pc', label: 'Home PC', expectedHostId: 'host_async_1' },
+      localVersion: '1.2.5',
+      sleepFn: async () => {},
+      runCli: async (_bin, args) => {
+        calls.push(args)
+        if (args[0] === 'terminal' && args[1] === 'create' && !args.includes('--worktree')) {
+          return {
+            status: 1,
+            stdout: JSON.stringify({ error: { code: 'invalid_params', message: 'No active worktree' } })
+          }
+        }
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return { status: 0, stdout: JSON.stringify({ result: { worktrees: [{ id: 'wt-async-1' }] } }) }
+        }
+        if (args[0] === 'terminal' && args[1] === 'create' && args.includes('--worktree')) {
+          const cmd = args[args.indexOf('--command') + 1]
+          const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1] ?? ''
+          nonce = /const n="([a-f0-9]+)"/.exec(Buffer.from(b64, 'base64').toString('utf8'))?.[1] ?? ''
+          return { status: 0, stdout: JSON.stringify({ result: { terminal: { handle: 'term_async_1' } } }) }
+        }
+        if (args[0] === 'terminal' && args[1] === 'read') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                terminal: {
+                  status: 'exited',
+                  tail: [
+                    `ORCH_BEGIN_${nonce}`,
+                    JSON.stringify({ ok: true, enabled: true, hostId: 'host_async_1', version: '1.2.5' }),
+                    `ORCH_END_${nonce}`
+                  ]
+                }
+              }
+            })
+          }
+        }
+        if (args[0] === 'terminal' && args[1] === 'close') {
+          closedHandles.push(args[args.indexOf('--terminal') + 1])
+          return { status: 0, stdout: '{}' }
+        }
+        return { status: 1, stdout: '' }
+      }
+    })
+    assert.equal(asyncRes.ok, true)
+    assert.equal(asyncRes.enabled, true)
+    assert.equal(calls.some((c) => c[0] === 'terminal' && c[1] === 'create' && c.includes('id:wt-async-1')), true)
+    assert.deepEqual(closedHandles, ['term_async_1'])
+
+    // defaultRunCliAsync drops execFile's wrapper error on numeric non-zero exits (no argv leak).
+    const nonZero = await defaultRunCliAsync(process.execPath, [
+      '-e',
+      'process.stderr.write("boom"); process.exit(2)',
+      '--',
+      '--worktree'
+    ])
+    assert.equal(nonZero.status, 2)
+    assert.equal(nonZero.stderr, 'boom')
+    assert.equal(nonZero.error, null)
+    assert.equal(classifyCliFailure(nonZero).error, 'remote_unreachable')
+
+    // Missing executable preserves ENOENT and maps to cli_spawn_failed.
+    const missing = await defaultRunCliAsync(join(dir, 'missing-orca-bin-does-not-exist'), ['--version'])
+    assert.equal(missing.error?.code, 'ENOENT')
+    assert.equal(classifyCliFailure(missing).error, 'cli_spawn_failed')
+  })
+
+  it('hardens trust table updates, environment probes, and bootstrap checks', async () => {
+    const configPath = join(dir, 'codex-config.toml')
+    const backupDir = join(dir, 'trust-backups')
+    const info = { key: 'user:my_hook', currentHash: 'sha256:new' }
+
+    // Ignores matching hash inside a different table and updates exact section in place (preserving CRLF).
+    writeFileSync(
+      configPath,
+      "[hooks.state.'other']\r\ntrusted_hash = \"sha256:new\"\r\n\r\n[hooks.state.'user:my_hook']\r\ntrusted_hash = \"sha256:old\" # keep\r\n",
+      'utf8'
+    )
+    assert.equal(approveCodexTrustEntry(configPath, info, backupDir).changed, true)
+    const updated = readFileSync(configPath, 'utf8')
+    assert.equal(updated.includes('\r\n'), true)
+    assert.equal((updated.match(/\[hooks\.state\.'user:my_hook'\]/g) ?? []).length, 1)
+    assert.match(updated, /trusted_hash = "sha256:new" # keep/)
+    assert.equal(approveCodexTrustEntry(configPath, info, backupDir).changed, false)
+
+    // LF file preserves LF when updated in place.
+    const lfConfigPath = join(dir, 'codex-config-lf.toml')
+    writeFileSync(lfConfigPath, "[hooks.state.'user:my_hook']\ntrusted_hash = \"sha256:old\"\n", 'utf8')
+    assert.equal(approveCodexTrustEntry(lfConfigPath, info, backupDir).changed, true)
+    const updatedLf = readFileSync(lfConfigPath, 'utf8')
+    assert.equal(updatedLf.includes('\r\n'), false)
+    assert.equal(updatedLf, "[hooks.state.'user:my_hook']\ntrusted_hash = \"sha256:new\"\n")
+
+    // probeSavedEnvironments / probeSavedEnvironmentsAsync fail closed with { ok: false }.
+    for (const [run, expectedError] of [
+      [() => ({ status: 1, stdout: '', stderr: 'boom' }), 'environment_list_failed'],
+      [() => ({ status: 0, stdout: '{bad json' }), 'environment_list_invalid_json'],
+      [() => ({ status: 1, stdout: '', error: { code: 'ETIMEDOUT' } }), 'cli_timeout']
+    ]) {
+      const syncProbe = probeSavedEnvironments('orca', run)
+      assert.equal(syncProbe.ok, false)
+      assert.equal(syncProbe.error, expectedError)
+      const asyncProbe = await probeSavedEnvironmentsAsync('orca', async () => run())
+      assert.equal(asyncProbe.ok, false)
+      assert.equal(asyncProbe.error, expectedError)
+    }
+
+    // Decoded bootstrap loader trims ORCA_ORCHESTRATION_TOGGLE_STATE and checks isFile() on package files.
+    const bootstrap = buildBootstrapCommand(['--status'], 'a1b2c3d4e5f6')
+    const b64 = /Buffer\.from\('([A-Za-z0-9+/=]+)'/.exec(bootstrap)?.[1] ?? ''
+    const decoded = Buffer.from(b64, 'base64').toString('utf8')
+    assert.match(decoded, /ORCA_ORCHESTRATION_TOGGLE_STATE\|\|''\)\.trim\(\)/)
+    assert.match(decoded, /!mfst\.isFile\(\)\|\|mfst\.isSymbolicLink\(\)/)
+    assert.match(decoded, /!sfst\.isFile\(\)\|\|sfst\.isSymbolicLink\(\)/)
   })
 
   it('parses update flags and rejects non-git folders safely', () => {

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, watch } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
+  REMOTE_BINDINGS_FILENAME,
   clearRuntimeActive,
   ensureStateFile,
   readRemoteBindings,
@@ -10,7 +11,7 @@ import {
   toggleEnabled,
   writeRuntimeActive
 } from './lib/state-store.mjs'
-import { executeRemoteStateCommand, listSavedEnvironments } from './lib/remote-control.mjs'
+import { executeRemoteStateCommand, probeSavedEnvironmentsAsync } from './lib/remote-control.mjs'
 import {
   GEMINI_HOOK_KEY,
   detectEnvironment,
@@ -29,6 +30,12 @@ let activeStatePath = null
 let checkSequence = 0
 let lastPublishedKey = null
 let lastHostKey = null
+let lastKnownEnabled = null
+let pendingBindingsRefresh = false
+let pendingStateCheck = false
+let pendingRefresh = false
+let isActive = false
+let lifecycleEpoch = 0
 let remoteBusy = false
 const remoteCache = new Map()
 
@@ -272,12 +279,63 @@ function stateSyncKey(state) {
   return `${state.enabled}|${Array.isArray(state.providers) ? state.providers.join(',') : 'auto'}`
 }
 
-async function queryRemoteStatus(orca, statePath, matchedBinding, hostState) {
+function finishRemoteBusy(orca, statePath, epoch) {
+  if (epoch !== lifecycleEpoch) {
+    return
+  }
+  remoteBusy = false
+  if (isActive && pendingRefresh) {
+    pendingRefresh = false
+    publishStatus(orca, statePath, false, true).catch(() => {})
+  }
+}
+
+async function resolveCheckedBinding(hostState, bindings) {
+  if (hostState.scope === 'unknown' && bindings.unconfirmed) {
+    const label = bindings.unconfirmed.label || bindings.unconfirmed.environment
+    const probe = await probeSavedEnvironmentsAsync(resolveOrcaBinary())
+    if (!probe.ok) {
+      return {
+        matched: null,
+        unavailable: {
+          status: 'unavailable',
+          error: 'environment_list_unavailable',
+          detail: probe.error
+            ? `Could not verify saved paired servers (${probe.error}); refusing unconfirmed fallback.`
+            : 'Could not verify saved paired servers; refusing unconfirmed fallback.',
+          label
+        }
+      }
+    }
+    const matched = resolveBindingForHost(hostState, bindings, {
+      savedEnvironmentCount: probe.environments.length
+    })
+    if (matched?.ambiguous) {
+      return {
+        matched,
+        unavailable: {
+          status: 'unavailable',
+          error: 'ambiguous_remote_servers',
+          detail: 'Multiple paired servers saved; bind an explicit hostId instead of "unconfirmed".',
+          label
+        }
+      }
+    }
+    return { matched, unavailable: null }
+  }
+  return { matched: resolveBindingForHost(hostState, bindings), unavailable: null }
+}
+
+async function queryRemoteStatus(orca, statePath, matchedBinding, hostState, seq = null) {
+  const epoch = lifecycleEpoch
   const label = matchedBinding.binding.label || matchedBinding.binding.environment
   const cacheKey = hostCacheKey(hostState, matchedBinding)
   remoteBusy = true
   try {
     await orca.host.call('statusBar.update', statusPayload(false, [], hostState, { status: 'syncing', label }))
+    if (!isActive || epoch !== lifecycleEpoch) {
+      return null
+    }
     const res = await executeRemoteStateCommand({
       orcaBin: resolveOrcaBinary(),
       environment: matchedBinding.binding.environment,
@@ -285,57 +343,81 @@ async function queryRemoteStatus(orca, statePath, matchedBinding, hostState) {
       action: 'status',
       binding: matchedBinding.binding
     })
+    if (!isActive || epoch !== lifecycleEpoch) {
+      return null
+    }
     const entry = res.ok
       ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
       : { status: 'unavailable', error: res.error || 'remote_unreachable', detail: res.detail || null, label }
     remoteCache.set(cacheKey, entry)
-    await orca.host.call('statusBar.update', statusPayload(false, [], hostState, entry))
+    if (seq === null || seq === checkSequence) {
+      await orca.host.call('statusBar.update', statusPayload(false, [], hostState, entry))
+    }
     return entry
   } finally {
-    remoteBusy = false
+    finishRemoteBusy(orca, statePath, epoch)
   }
 }
 
 async function publishStatus(orca, statePath, verifyIntegrations = false, refreshRemote = false) {
+  if (!isActive) {
+    return false
+  }
+  const epoch = lifecycleEpoch
   const seq = ++checkSequence
   const state = readStateForUi(statePath)
+  lastKnownEnabled = state.enabled
   const hostState = await resolveFocusedHostState(orca)
+  if (!isActive || epoch !== lifecycleEpoch || seq !== checkSequence) {
+    return false
+  }
   const bindings = readRemoteBindings(statePath)
-  const savedCount =
-    hostState.scope === 'unknown' && bindings.unconfirmed
-      ? listSavedEnvironments(resolveOrcaBinary()).length
-      : 1
-  const matchedBinding = resolveBindingForHost(hostState, bindings, {
-    savedEnvironmentCount: savedCount
-  })
-  const currentHostKey = hostCacheKey(hostState, matchedBinding)
+  const tentativeUnconfirmed = hostState.scope === 'unknown' && Boolean(bindings.unconfirmed)
+  if (tentativeUnconfirmed) {
+    const tentativeHostKey = hostCacheKey(hostState, { key: 'unconfirmed', binding: bindings.unconfirmed })
+    if (remoteBusy) {
+      pendingRefresh = true
+      return remoteCache.get(tentativeHostKey)?.enabled ?? false
+    }
+    if (!refreshRemote && lastHostKey === tentativeHostKey && remoteCache.has(tentativeHostKey)) {
+      lastPublishedKey = `${stateSyncKey(state)}|${tentativeHostKey}`
+      const cached = remoteCache.get(tentativeHostKey)
+      await orca.host.call('statusBar.update', statusPayload(false, [], hostState, cached))
+      return cached?.enabled ?? false
+    }
+  }
+
+  const resolved = await resolveCheckedBinding(hostState, bindings)
+  if (!isActive || epoch !== lifecycleEpoch || seq !== checkSequence) {
+    return false
+  }
+  const matchedBinding = resolved.matched
+  const currentHostKey = hostCacheKey(
+    hostState,
+    matchedBinding ?? (tentativeUnconfirmed ? { key: 'unconfirmed', binding: bindings.unconfirmed } : null)
+  )
   const hostChanged = lastHostKey !== currentHostKey
 
-  if (matchedBinding?.ambiguous) {
+  if (resolved.unavailable) {
     lastHostKey = currentHostKey
     lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
-    const label = matchedBinding.binding.label || matchedBinding.binding.environment
-    await orca.host.call(
-      'statusBar.update',
-      statusPayload(false, [], hostState, {
-        status: 'unavailable',
-        error: 'ambiguous_remote_servers',
-        detail: 'Multiple paired servers saved; bind an explicit hostId instead of "unconfirmed".',
-        label
-      })
-    )
+    await orca.host.call('statusBar.update', statusPayload(false, [], hostState, resolved.unavailable))
     return false
   }
 
   if (matchedBinding) {
     if (refreshRemote || hostChanged || !remoteCache.has(currentHostKey)) {
       if (remoteBusy) {
-        // Keep previous lastHostKey so the next workspace.changed event refreshes once idle.
+        // Keep previous lastHostKey and queue a follow-up refresh once the active remote call finishes.
+        pendingRefresh = true
         return remoteCache.get(currentHostKey)?.enabled ?? false
       }
       lastHostKey = currentHostKey
       lastPublishedKey = `${stateSyncKey(state)}|${currentHostKey}`
-      await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
+      await queryRemoteStatus(orca, statePath, matchedBinding, hostState, seq)
+      if (!isActive || epoch !== lifecycleEpoch || seq !== checkSequence) {
+        return false
+      }
       return remoteCache.get(currentHostKey)?.enabled ?? false
     }
     lastHostKey = currentHostKey
@@ -350,7 +432,7 @@ async function publishStatus(orca, statePath, verifyIntegrations = false, refres
   await orca.host.call('statusBar.update', statusPayload(state.enabled, [], hostState))
   if (state.enabled && verifyIntegrations && hostState.scope === 'local') {
     const warnings = await detectIntegrationWarnings(state.providers ?? null)
-    if (seq === checkSequence && warnings.length > 0) {
+    if (isActive && epoch === lifecycleEpoch && seq === checkSequence && warnings.length > 0) {
       await orca.host.call('statusBar.update', statusPayload(true, warnings, hostState))
     }
   }
@@ -361,6 +443,7 @@ async function publishStatus(orca, statePath, verifyIntegrations = false, refres
 export default async function activate(orca) {
   const statePath = resolveStatePath()
   activeStatePath = statePath
+  isActive = true
   try {
     ensureStateFile(statePath)
   } catch (error) {
@@ -369,41 +452,48 @@ export default async function activate(orca) {
   // Signals to hooks that this plugin is enabled, running this version, and exposes controlScript + hostId.
   writeRuntimeActive(statePath)
 
+  const activationEpoch = lifecycleEpoch
   await publishStatus(orca, statePath, true, true)
+  if (!isActive || activationEpoch !== lifecycleEpoch) {
+    return
+  }
 
   orca.commands.register(COMMAND_ID, async () => {
+    if (!isActive) {
+      return 'Orchestration: inactive'
+    }
     if (remoteBusy) {
       return 'Orchestration: sync already in progress'
     }
+    const epoch = lifecycleEpoch
     const hostState = await resolveFocusedHostState(orca)
-    const bindings = readRemoteBindings(statePath)
-    const savedCount =
-      hostState.scope === 'unknown' && bindings.unconfirmed
-        ? listSavedEnvironments(resolveOrcaBinary()).length
-        : 1
-    const matchedBinding = resolveBindingForHost(hostState, bindings, {
-      savedEnvironmentCount: savedCount
-    })
-    if (matchedBinding?.ambiguous) {
-      const label = matchedBinding.binding.label || matchedBinding.binding.environment
-      await orca.host.call(
-        'statusBar.update',
-        statusPayload(false, [], hostState, {
-          status: 'unavailable',
-          error: 'ambiguous_remote_servers',
-          detail: 'Multiple paired servers saved; bind an explicit hostId instead of "unconfirmed".',
-          label
-        })
-      )
-      return `Orchestration: N/A (${label})`
+    if (!isActive || epoch !== lifecycleEpoch) {
+      return 'Orchestration: inactive'
     }
+    const bindings = readRemoteBindings(statePath)
+    const resolved = await resolveCheckedBinding(hostState, bindings)
+    if (!isActive || epoch !== lifecycleEpoch) {
+      return 'Orchestration: inactive'
+    }
+    if (resolved.unavailable) {
+      await orca.host.call('statusBar.update', statusPayload(false, [], hostState, resolved.unavailable))
+      return `Orchestration: N/A (${resolved.unavailable.label})`
+    }
+    const matchedBinding = resolved.matched
     if (matchedBinding) {
+      if (remoteBusy) {
+        return 'Orchestration: sync already in progress'
+      }
+      const clickSeq = ++checkSequence
       const cacheKey = hostCacheKey(hostState, matchedBinding)
       const label = matchedBinding.binding.label || matchedBinding.binding.environment
       const cached = remoteCache.get(cacheKey)
       // Never toggle blindly when remote state is unknown/unavailable: retry status read first.
       if (!cached || cached.status !== 'ok') {
-        const refreshed = await queryRemoteStatus(orca, statePath, matchedBinding, hostState)
+        const refreshed = await queryRemoteStatus(orca, statePath, matchedBinding, hostState, clickSeq)
+        if (!refreshed || !isActive || epoch !== lifecycleEpoch) {
+          return 'Orchestration: inactive'
+        }
         orca.log(`Remote status (${label}): ${refreshed.status === 'ok' ? (refreshed.enabled ? 'ON' : 'OFF') : refreshed.error}`)
         return refreshed.status === 'ok'
           ? `Orchestration: ${refreshed.enabled ? 'ON' : 'OFF'} (${label})`
@@ -413,6 +503,9 @@ export default async function activate(orca) {
       remoteBusy = true
       try {
         await orca.host.call('statusBar.update', statusPayload(false, [], hostState, { status: 'syncing', label }))
+        if (!isActive || epoch !== lifecycleEpoch) {
+          return 'Orchestration: inactive'
+        }
         const res = await executeRemoteStateCommand({
           orcaBin: resolveOrcaBinary(),
           environment: matchedBinding.binding.environment,
@@ -421,11 +514,16 @@ export default async function activate(orca) {
           desiredEnabled: desired,
           binding: matchedBinding.binding
         })
+        if (!isActive || epoch !== lifecycleEpoch) {
+          return 'Orchestration: inactive'
+        }
         const nextEntry = res.ok
           ? { status: 'ok', enabled: res.enabled === true, version: res.version, label, hostId: res.hostId }
           : { status: 'unavailable', error: res.error || 'remote_update_failed', detail: res.detail || null, label }
         remoteCache.set(cacheKey, nextEntry)
-        await orca.host.call('statusBar.update', statusPayload(false, [], hostState, nextEntry))
+        if (clickSeq === checkSequence) {
+          await orca.host.call('statusBar.update', statusPayload(false, [], hostState, nextEntry))
+        }
         orca.log(
           res.ok
             ? `Remote orchestration mode (${label}): ${nextEntry.enabled ? 'ON' : 'OFF'}`
@@ -435,7 +533,7 @@ export default async function activate(orca) {
           ? `Orchestration: ${nextEntry.enabled ? 'ON' : 'OFF'} (${label})`
           : `Orchestration: N/A (${label})`
       } finally {
-        remoteBusy = false
+        finishRemoteBusy(orca, statePath, epoch)
       }
     }
 
@@ -447,9 +545,11 @@ export default async function activate(orca) {
 
   try {
     eventSub = orca.events.on('workspace.changed', () => {
-      const state = readStateForUi(statePath)
-      // Re-reads remote state ONLY when the focused host key changes (zero polling).
-      publishStatus(orca, statePath, state.enabled, false).catch(() => {})
+      if (remoteBusy) {
+        pendingRefresh = true
+      }
+      // Re-reads remote state ONLY when the focused host key changes (zero polling or local probes).
+      publishStatus(orca, statePath, false, false).catch(() => {})
     })
   } catch {
     // Older Orca versions without workspace:read keep working with local state only.
@@ -461,17 +561,44 @@ export default async function activate(orca) {
     mkdirSync(stateDir, { recursive: true })
     if (existsSync(stateDir)) {
       watcher = watch(stateDir, (_eventType, filename) => {
-        if (filename && filename !== stateName) {
+        if (filename && filename !== stateName && filename !== REMOTE_BINDINGS_FILENAME) {
           return
+        }
+        if (!filename || filename === REMOTE_BINDINGS_FILENAME) {
+          pendingBindingsRefresh = true
+        }
+        if (!filename || filename === stateName) {
+          pendingStateCheck = true
         }
         clearTimeout(syncTimer)
         syncTimer = setTimeout(() => {
-          const state = readStateForUi(statePath)
+          const bindingsChanged = pendingBindingsRefresh
+          const stateChanged = pendingStateCheck
+          pendingBindingsRefresh = false
+          pendingStateCheck = false
+          if (!isActive) {
+            return
+          }
+          const state = stateChanged ? readStateForUi(statePath) : null
+          const becameEnabled = state ? lastKnownEnabled === false && state.enabled === true : false
+          if (bindingsChanged) {
+            lastHostKey = null
+            remoteCache.clear()
+            if (remoteBusy) {
+              pendingRefresh = true
+              return
+            }
+            publishStatus(orca, statePath, becameEnabled, true).catch(() => {})
+            return
+          }
+          if (!state) {
+            return
+          }
           const prefix = `${stateSyncKey(state)}|`
           if (lastPublishedKey && lastPublishedKey.startsWith(prefix)) {
             return
           }
-          publishStatus(orca, statePath, state.enabled, false).catch(() => {})
+          publishStatus(orca, statePath, becameEnabled, false).catch(() => {})
         }, 50)
       })
     }
@@ -481,9 +608,15 @@ export default async function activate(orca) {
 }
 
 export function deactivate() {
+  isActive = false
+  lifecycleEpoch += 1
   checkSequence += 1
   lastPublishedKey = null
   lastHostKey = null
+  lastKnownEnabled = null
+  pendingBindingsRefresh = false
+  pendingStateCheck = false
+  pendingRefresh = false
   remoteBusy = false
   remoteCache.clear()
   clearTimeout(syncTimer)

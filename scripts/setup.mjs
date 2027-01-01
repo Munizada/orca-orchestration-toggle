@@ -19,7 +19,7 @@ import {
 import {
   executeRemoteStateCommand,
   isCompatibleVersion,
-  listSavedEnvironments
+  probeSavedEnvironments
 } from '../lib/remote-control.mjs'
 import {
   PLUGIN_ROOT,
@@ -174,11 +174,17 @@ async function handleRemoteBinding(flags, envInfo, statePath) {
   if (!envInfo.orca.cliPath) {
     throw new Error('Orca CLI not found; cannot bind a remote environment.')
   }
-  const saved = listSavedEnvironments(envInfo.orca.cliPath)
+  const probe = probeSavedEnvironments(envInfo.orca.cliPath)
+  if (flags.remoteHostKey === 'unconfirmed' && !probe.ok) {
+    throw new Error(
+      `Could not verify saved Orca environments (${probe.error || 'unknown_error'}). Refusing ambiguous "unconfirmed" binding until \`orca environment list\` succeeds, or pass --remote-host-key <hostId> explicitly.`
+    )
+  }
+  const saved = probe.ok ? probe.environments : []
   const exists = saved.some(
     (entry) => entry?.name === flags.bindRemote || entry?.id === flags.bindRemote
   )
-  if (saved.length > 0 && !exists) {
+  if (probe.ok && saved.length > 0 && !exists) {
     throw new Error(
       `Environment "${flags.bindRemote}" not found in \`orca environment list\`. Available: ${saved.map((e) => e.name || e.id).join(', ')}`
     )
@@ -242,7 +248,7 @@ async function main() {
 
   if (process.platform === 'win32' && hasUnsafeHookPathChars(PLUGIN_ROOT)) {
     throw new Error(
-      `Plugin path contains unsafe shell characters (${PLUGIN_ROOT}). Move it to a plain path without & | ; ^ ( ) < > \` " '.`
+      `Plugin path contains unsafe shell characters (${PLUGIN_ROOT}). Move it to a plain path without & | ; ^ ( ) < > \` " ' ! %.`
     )
   }
   if (process.platform === 'win32' && hasSpacesInPath(PLUGIN_ROOT)) {

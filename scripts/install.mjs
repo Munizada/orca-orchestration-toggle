@@ -46,20 +46,32 @@ export function hasSpacesInPath(targetPath) {
   return /\s/.test(targetPath)
 }
 
+const SAFE_POSIX_TOKEN_RE = /^[A-Za-z0-9._/-]+$/
+
 export function hasUnsafeHookPathChars(targetPath) {
-  return /[&|;^()<>`"']/.test(targetPath)
+  return /[&|;^()<>`"'!%]/.test(targetPath)
 }
 
 function quotePosix(value) {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
+function formatPosixToken(value) {
+  return SAFE_POSIX_TOKEN_RE.test(value) ? value : quotePosix(value)
+}
+
 export function resolveNodeCommand(platform = process.platform, execPath = process.execPath) {
   const normalized = execPath.replaceAll('\\', '/')
-  if (normalized && !hasSpacesInPath(normalized) && !hasUnsafeHookPathChars(normalized)) {
+  if (platform === 'win32') {
+    if (normalized && !hasSpacesInPath(normalized) && !hasUnsafeHookPathChars(normalized)) {
+      return normalized
+    }
+    return 'node'
+  }
+  if (normalized && SAFE_POSIX_TOKEN_RE.test(normalized)) {
     return normalized
   }
-  return platform === 'win32' ? 'node' : quotePosix(execPath)
+  return quotePosix(execPath)
 }
 
 export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT, options = {}) {
@@ -69,7 +81,7 @@ export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT, options = {
   if (platform === 'win32') {
     if (hasUnsafeHookPathChars(scriptPath)) {
       throw new Error(
-        `Plugin path contains unsafe shell characters (${scriptPath}). Move it to a plain path without & | ; ^ ( ) < > \` " '.`
+        `Plugin path contains unsafe shell characters (${scriptPath}). Move it to a plain path without & | ; ^ ( ) < > \` " ' ! %.`
       )
     }
     // Leave clean paths unquoted so existing Codex trusted_hash entries never change.
@@ -80,7 +92,7 @@ export function buildHookCommand(provider, pluginRoot = PLUGIN_ROOT, options = {
     return `${nodeToken} ${scriptToken} ${provider}`
   }
   const nodeToken = resolveNodeCommand(platform, execPath)
-  const scriptToken = hasSpacesInPath(scriptPath) ? quotePosix(scriptPath) : scriptPath
+  const scriptToken = formatPosixToken(scriptPath)
   return `${nodeToken} ${scriptToken} ${provider}`
 }
 
@@ -630,11 +642,45 @@ export function formatCodexTrustBlock(info) {
   return `[hooks.state.'${info.key}']\ntrusted_hash = "${info.currentHash}"\n`
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 export function approveCodexTrustEntry(codexConfigPath, info, backupDir = join(DEFAULT_STATE_DIR, 'backups')) {
   const existing = existsSync(codexConfigPath) ? readFileSync(codexConfigPath, 'utf8') : ''
-  if (existing.includes(info.key) && existing.includes(info.currentHash)) {
-    return { changed: false, path: codexConfigPath, backup: null }
+  const eol = existing.includes('\r\n') ? '\r\n' : '\n'
+  const lines = existing.split(/\r?\n/)
+  const escapedKey = escapeRegex(info.key)
+  const headerRe = new RegExp(`^\\s*\\[hooks\\.state\\.(?:'${escapedKey}'|"${escapedKey}")\\]\\s*(?:#.*)?$`)
+  const headerIdx = lines.findIndex((line) => headerRe.test(line))
+
+  if (headerIdx !== -1) {
+    let sectionEnd = lines.length
+    for (let i = headerIdx + 1; i < lines.length; i += 1) {
+      if (/^\s*\[/.test(lines[i])) {
+        sectionEnd = i
+        break
+      }
+    }
+    const hashLineRe = /^(\s*trusted_hash\s*=\s*)(?:"([^"]*)"|'([^']*)')(\s*(?:#.*)?)$/
+    for (let i = headerIdx + 1; i < sectionEnd; i += 1) {
+      const match = hashLineRe.exec(lines[i])
+      if (!match) continue
+      const currentValue = match[2] ?? match[3]
+      if (currentValue === info.currentHash) {
+        return { changed: false, path: codexConfigPath, backup: null }
+      }
+      lines[i] = `${match[1]}"${info.currentHash}"${match[4]}`
+      const backup = backupFile(codexConfigPath, backupDir, 'codex-config.toml')
+      writeFileSync(codexConfigPath, lines.join(eol), 'utf8')
+      return { changed: true, path: codexConfigPath, backup }
+    }
+    lines.splice(headerIdx + 1, 0, `trusted_hash = "${info.currentHash}"`)
+    const backup = backupFile(codexConfigPath, backupDir, 'codex-config.toml')
+    writeFileSync(codexConfigPath, lines.join(eol), 'utf8')
+    return { changed: true, path: codexConfigPath, backup }
   }
+
   const backup = backupFile(codexConfigPath, backupDir, 'codex-config.toml')
   const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n\n' : existing.length > 0 ? '\n' : ''
   writeFileSync(codexConfigPath, `${existing}${separator}${formatCodexTrustBlock(info)}`, 'utf8')
