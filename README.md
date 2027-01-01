@@ -35,7 +35,7 @@ A lightweight, zero-dependency global **`Orchestration: OFF / ON`** status bar t
   - `~/.orca/orchestration-toggle/state.json` stores only `{ version, enabled, updatedAt, providers? }` (defaults to `OFF`, written atomically; `providers` tracks selected scope so unselected agents never trigger false `!` warnings).
   - `~/.orca/orchestration-toggle/worker-sessions/<sha256>` stores empty marker files (capped at 200) for dispatched worker sessions so parallel workers never race with toggle clicks and raw session IDs/prompt text are never written.
 - **Fail-closed anti-recursion:** skips dispatched worker prompts (official preamble and Windows brief pointer), nested Antigravity subagents (`rootConversationId !== conversationId`), previously seen worker sessions, and any error/missing identity.
-- **Token-lean:** when `ON`, injects a single ~48-token hint telling the agent to use Orca's official orchestration skill only when delegation brings real benefit (never re-injecting `SKILL.md`, never changing configured models/effort/limits). When `OFF`, emits nothing / `{}`.
+- **Token-lean active coordinator:** when `ON`, injects a single ~68-token hint instructing the agent to act as an active coordinator using Orca's official orchestration skill (splitting discovery/execution/verification, dispatching independent workers in parallel, and using lighter/faster worker models for routine subtasks while keeping main chat settings unchanged; never re-injecting `SKILL.md`). When `OFF`, emits nothing / `{}`.
 
 ## Prerequisites
 - **Official Orca** `>= 1.4.300` (running during setup).

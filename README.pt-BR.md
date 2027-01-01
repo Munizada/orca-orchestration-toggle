@@ -35,7 +35,7 @@ Botão global leve e sem dependências **`Orchestration: OFF / ON`** na barra de
   - `~/.orca/orchestration-toggle/state.json` guarda apenas `{ version, enabled, updatedAt, providers? }` (inicia em `OFF`, gravação atômica; `providers` salva o escopo escolhido para não gerar alerta `!` em provedor não selecionado).
   - `~/.orca/orchestration-toggle/worker-sessions/<sha256>` guarda marcadores vazios (máximo 200) para workers, evitando corrida com cliques no toggle e sem gravar IDs brutos nem prompts.
 - **Anti-recursão fail-closed:** ignora prompts de workers despachados (preâmbulo oficial e ponteiro Windows), subagentes aninhados do Antigravity (`rootConversationId !== conversationId`), sessões worker já vistas e qualquer erro ou identidade ausente.
-- **Econômico em tokens:** em `ON`, injeta uma dica curta (~48 tokens) para usar a skill oficial apenas quando delegar trouxer ganho real (sem reinjetar `SKILL.md` e sem mexer em modelo/esforço). Em `OFF`, não injeta nada (`{}` / vazio).
+- **Coordenador ativo e econômico em tokens:** em `ON`, injeta uma dica curta (~68 tokens) orientando o agente a atuar como coordenador usando a skill oficial do Orca (dividindo descoberta/execução/verificação, despachando workers independentes em paralelo e usando modelos/esforço mais leves nos workers para subtarefas rotineiras sem mudar o chat principal; sem reinjetar `SKILL.md`). Em `OFF`, não injeta nada (`{}` / vazio).
 
 ## Pré-requisitos
 - **Orca oficial** `>= 1.4.300` (aberto durante o setup).

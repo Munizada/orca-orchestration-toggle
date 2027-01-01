@@ -257,9 +257,11 @@ describe('orchestration toggle plugin', () => {
     const codexOut = JSON.parse(evaluateHook('codex', codexPayload, { statePath, env: {} }))
     assert.equal(codexOut.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
     assert.match(codexOut.hookSpecificOutput.additionalContext, /\$orchestration/)
+    assert.match(codexOut.hookSpecificOutput.additionalContext, /active coordinator/i)
 
     const agyOut = JSON.parse(evaluateHook('antigravity', agyPayload, { statePath, env: {} }))
     assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /\/orchestration/)
+    assert.match(agyOut.injectSteps[0].systemMessage.systemMessage, /active coordinator/i)
 
     // Antigravity skips follow-up tool-loop invocations (invocationNum > 0).
     assert.equal(
